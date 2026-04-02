@@ -101,10 +101,33 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Extract CoreDNS version
+        id: coredns
+        run: |
+          COREDNS_VERSION=$(grep '^COREDNS_VERSION' Makefile | head -1 | sed 's/.*?= *//' | tr -d ' ')
+          echo "version=${COREDNS_VERSION}" >> "$GITHUB_OUTPUT"
       - name: Generate checksums
         run: |
           cd dist
           sha256sum *.rpm *.deb > SHA256SUMS
+      - name: Generate release body
+        run: |
+          {
+            echo "## Base"
+            echo "- **CoreDNS**: ${{ steps.coredns.outputs.version }}"
+            echo ""
+            echo "## Packages"
+            echo "| File | Platform |"
+            echo "|---|---|"
+            echo '| `*.el9.x86_64.rpm` | RHEL/AlmaLinux 9 (x86_64) |'
+            echo '| `*.el9.aarch64.rpm` | RHEL/AlmaLinux 9 (aarch64) |'
+            echo '| `*.el10.x86_64.rpm` | RHEL/AlmaLinux 10 (x86_64) |'
+            echo '| `*.el10.aarch64.rpm` | RHEL/AlmaLinux 10 (aarch64) |'
+            echo '| `*~jammy_amd64.deb` | Ubuntu 22.04 (amd64) |'
+            echo '| `*~jammy_arm64.deb` | Ubuntu 22.04 (arm64) |'
+            echo '| `*~noble_amd64.deb` | Ubuntu 24.04 (amd64) |'
+            echo '| `*~noble_arm64.deb` | Ubuntu 24.04 (arm64) |'
+          } > release-body.md
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -113,3 +136,5 @@ jobs:
             dist/*.deb
             dist/SHA256SUMS
           generate_release_notes: true
+          body_path: release-body.md
+          append_body: true

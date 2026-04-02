@@ -2,6 +2,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/libraz/coredns-dynresolve/ci.yml?branch=main&label=CI)](https://github.com/libraz/coredns-dynresolve/actions)
 [![Version](https://img.shields.io/github/v/release/libraz/coredns-dynresolve?label=version)](https://github.com/libraz/coredns-dynresolve/releases)
+[![codecov](https://codecov.io/gh/libraz/coredns-dynresolve/branch/main/graph/badge.svg)](https://codecov.io/gh/libraz/coredns-dynresolve)
 [![License](https://img.shields.io/github/license/libraz/coredns-dynresolve)](https://github.com/libraz/coredns-dynresolve/blob/main/LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go)](https://go.dev/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)](https://github.com/libraz/coredns-dynresolve)
@@ -295,6 +296,8 @@ The environment variable form is recommended for production to avoid storing sec
 - **`PUT /v1/state` is a full replacement.** Replaces all services within the zone. Zone validation applies to each entry. For granular changes, use `PUT /v1/services/{name}`, `POST /v1/services/{name}/records`, or `DELETE /v1/services/{name}/records`.
 
 ## Building
+
+Default base: **CoreDNS v1.12.1**. Override with `make build COREDNS_VERSION=v1.x.x`.
 
 ```bash
 git clone https://github.com/libraz/coredns-dynresolve.git

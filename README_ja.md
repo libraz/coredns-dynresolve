@@ -2,6 +2,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/libraz/coredns-dynresolve/ci.yml?branch=main&label=CI)](https://github.com/libraz/coredns-dynresolve/actions)
 [![Version](https://img.shields.io/github/v/release/libraz/coredns-dynresolve?label=version)](https://github.com/libraz/coredns-dynresolve/releases)
+[![codecov](https://codecov.io/gh/libraz/coredns-dynresolve/branch/main/graph/badge.svg)](https://codecov.io/gh/libraz/coredns-dynresolve)
 [![License](https://img.shields.io/github/license/libraz/coredns-dynresolve)](https://github.com/libraz/coredns-dynresolve/blob/main/LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go)](https://go.dev/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)](https://github.com/libraz/coredns-dynresolve)
@@ -293,6 +294,8 @@ infra.local {
 - **`PUT /v1/state` は全置換。** ゾーン内の全サービスを置換する。各エントリにゾーン検証を適用。個別変更には `PUT /v1/services/{name}`、`POST /v1/services/{name}/records`、`DELETE /v1/services/{name}/records` を使用。
 
 ## ビルド
+
+デフォルトベース: **CoreDNS v1.12.1**。`make build COREDNS_VERSION=v1.x.x` で変更可能。
 
 ```bash
 git clone https://github.com/libraz/coredns-dynresolve.git
