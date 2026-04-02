@@ -9,6 +9,9 @@ Source0:        coredns-dynresolve-%{version}.tar.gz
 
 BuildRequires:  make
 
+# Go static binary has no debuginfo
+%define debug_package %{nil}
+
 %description
 CoreDNS DNS server with the dynresolve plugin, which provides dynamic DNS
 resolution driven by a REST API. An external controller pushes service state
