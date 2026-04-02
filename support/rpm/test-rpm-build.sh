@@ -19,7 +19,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-VERSION="${COREDNS_DYNRESOLVE_VERSION:-$(git -C "${PROJECT_DIR}" describe --tags --always --dirty 2>/dev/null | sed 's/^v//' || echo "0.0.0")}"
+VERSION="${COREDNS_DYNRESOLVE_VERSION:-$(git -C "${PROJECT_DIR}" describe --tags --always --dirty 2>/dev/null | sed 's/^v//;s/-/./g' || echo "0.0.0")}"
 
 echo "Building RPM for EL${EL_VERSION}, version ${VERSION}..."
 
@@ -29,6 +29,9 @@ mkdir -p "${TARBALL_DIR}/coredns-dynresolve-${VERSION}"
 git -C "${PROJECT_DIR}" archive HEAD | tar -x -C "${TARBALL_DIR}/coredns-dynresolve-${VERSION}"
 tar -czf "${TARBALL_DIR}/coredns-dynresolve-${VERSION}.tar.gz" \
     -C "${TARBALL_DIR}" "coredns-dynresolve-${VERSION}"
+
+# Copy spec file alongside tarball for rpmbuild
+cp "${SCRIPT_DIR}/coredns-dynresolve.spec" "${TARBALL_DIR}/"
 
 # Build Docker image
 docker buildx build \

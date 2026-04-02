@@ -19,7 +19,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-VERSION="${COREDNS_DYNRESOLVE_VERSION:-$(git -C "${PROJECT_DIR}" describe --tags --always --dirty 2>/dev/null | sed 's/^v//' || echo "0.0.0")}"
+VERSION="${COREDNS_DYNRESOLVE_VERSION:-$(git -C "${PROJECT_DIR}" describe --tags --always --dirty 2>/dev/null | sed 's/^v//;s/-/./g' || echo "0.0.0")}"
 
 echo "Building DEB for Ubuntu ${UBUNTU_VERSION}, version ${VERSION}..."
 
