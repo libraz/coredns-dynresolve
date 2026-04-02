@@ -1,0 +1,26 @@
+ARG UBUNTU_VERSION=22.04
+FROM ubuntu:${UBUNTU_VERSION}
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y \
+    devscripts \
+    debhelper \
+    fakeroot \
+    lintian \
+    git \
+    make \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Go
+ARG GO_VERSION=1.26.1
+RUN ARCH=$(dpkg --print-architecture) && \
+    curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${ARCH}.tar.gz" | \
+    tar -C /usr/local -xzf -
+ENV PATH="/usr/local/go/bin:${PATH}"
+
+COPY support/deb/build-deb.sh /build-deb.sh
+RUN chmod +x /build-deb.sh
+
+ENTRYPOINT ["/build-deb.sh"]

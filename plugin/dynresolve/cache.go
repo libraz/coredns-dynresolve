@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package dynresolve
+
+import (
+	"strconv"
+	"sync"
+	"time"
+)
+
+// cacheEntry stores a cached record set with its creation time.
+type cacheEntry struct {
+	rs      RecordSet
+	created time.Time
+}
+
+// Cache provides a per-name TTL cache with stale serving support.
+// Entries that have expired are still returned as stale, allowing
+// callers to use them as a fallback when the source is unavailable.
+type Cache struct {
+	mu      sync.RWMutex
+	entries map[string]cacheEntry
+	ttl     time.Duration
+}
+
+// NewCache creates a new cache with the given TTL.
+func NewCache(ttl time.Duration) *Cache {
+	return &Cache{
+		entries: make(map[string]cacheEntry),
+		ttl:     ttl,
+	}
+}
+
+// Get returns the cached record set for the given name and query type.
+// fresh indicates the TTL has not expired; found indicates an entry exists.
+func (c *Cache) Get(name string, qtype uint16) (rs RecordSet, fresh bool, found bool) {
+	key := cacheKey(name, qtype)
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	entry, ok := c.entries[key]
+	if !ok {
+		return RecordSet{}, false, false
+	}
+
+	if time.Since(entry.created) < c.ttl {
+		return entry.rs, true, true
+	}
+
+	return entry.rs, false, true
+}
+
+// Set stores a record set in the cache with the current time.
+func (c *Cache) Set(name string, qtype uint16, rs RecordSet) {
+	key := cacheKey(name, qtype)
+
+	c.mu.Lock()
+	c.entries[key] = cacheEntry{rs: rs, created: time.Now()}
+	c.mu.Unlock()
+}
+
+// cacheKey builds a cache key from the name and query type.
+func cacheKey(name string, qtype uint16) string {
+	return name + ":" + strconv.FormatUint(uint64(qtype), 10)
+}

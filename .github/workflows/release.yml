@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: Lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.11.4
+      - name: Test
+        run: go test -race ./...
+
+  build-rpm:
+    name: Build RPM (${{ matrix.el_version }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    needs: [test]
+    strategy:
+      matrix:
+        include:
+          - el_version: "9"
+            arch: x86_64
+            runner: ubuntu-latest
+          - el_version: "9"
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+          - el_version: "10"
+            arch: x86_64
+            runner: ubuntu-latest
+          - el_version: "10"
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build RPM
+        run: |
+          export COREDNS_DYNRESOLVE_VERSION="${GITHUB_REF_NAME#v}"
+          support/rpm/test-rpm-build.sh --el-version ${{ matrix.el_version }}
+      - name: Upload RPM
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpm-el${{ matrix.el_version }}-${{ matrix.arch }}
+          path: dist/rpm/*.rpm
+
+  build-deb:
+    name: Build DEB (${{ matrix.ubuntu_version }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    needs: [test]
+    strategy:
+      matrix:
+        include:
+          - ubuntu_version: "22.04"
+            codename: jammy
+            arch: amd64
+            runner: ubuntu-latest
+          - ubuntu_version: "22.04"
+            codename: jammy
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - ubuntu_version: "24.04"
+            codename: noble
+            arch: amd64
+            runner: ubuntu-latest
+          - ubuntu_version: "24.04"
+            codename: noble
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build DEB
+        run: |
+          export COREDNS_DYNRESOLVE_VERSION="${GITHUB_REF_NAME#v}"
+          support/deb/test-deb-build.sh --ubuntu-version ${{ matrix.ubuntu_version }}
+      - name: Upload DEB
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.codename }}-${{ matrix.arch }}
+          path: dist/deb/*.deb
+
+  release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    needs: [build-rpm, build-deb]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum *.rpm *.deb > SHA256SUMS
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.rpm
+            dist/*.deb
+            dist/SHA256SUMS
+          generate_release_notes: true

@@ -1,0 +1,38 @@
+#!/usr/bin/make -f
+
+export PATH := /usr/local/go/bin:$(PATH)
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	make build COREDNS_VERSION=v1.12.1
+
+override_dh_auto_install:
+	install -D -m 0755 coredns debian/coredns-dynresolve/usr/local/bin/coredns
+	install -D -m 0644 support/systemd/coredns-dynresolve.service \
+		debian/coredns-dynresolve/lib/systemd/system/coredns.service
+	install -d -m 0755 debian/coredns-dynresolve/etc/coredns
+	install -d -m 0755 debian/coredns-dynresolve/var/lib/coredns
+	printf '%s\n' \
+		'service.local {' \
+		'    dynresolve {' \
+		'        api listen 127.0.0.1:8080' \
+		'        api token {env.DYNRESOLVE_TOKEN}' \
+		'        api allow 127.0.0.0/8' \
+		'        api rate-limit 10' \
+		'        ttl 5' \
+		'        cache 100ms' \
+		'    }' \
+		'    errors' \
+		'}' \
+		'' \
+		'. {' \
+		'    forward . /etc/resolv.conf' \
+		'    log' \
+		'    errors' \
+		'}' \
+		> debian/coredns-dynresolve/etc/coredns/Corefile
+
+override_dh_auto_test:
+	# Tests run separately in CI

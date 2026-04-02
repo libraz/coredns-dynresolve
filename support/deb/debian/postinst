@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        # Create coredns user/group if not exists
+        if ! getent group coredns >/dev/null; then
+            addgroup --system coredns
+        fi
+        if ! getent passwd coredns >/dev/null; then
+            adduser --system --ingroup coredns --home /var/lib/coredns \
+                --no-create-home --shell /usr/sbin/nologin coredns
+        fi
+
+        # Set ownership
+        chown -R coredns:coredns /var/lib/coredns
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

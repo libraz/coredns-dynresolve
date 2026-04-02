@@ -1,0 +1,22 @@
+ARG EL_VERSION=9
+FROM almalinux:${EL_VERSION}
+
+RUN dnf install -y \
+    rpm-build \
+    rpmdevtools \
+    git \
+    make \
+    && dnf clean all
+
+# Install Go
+ARG GO_VERSION=1.26.1
+RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | \
+    tar -C /usr/local -xzf -
+ENV PATH="/usr/local/go/bin:${PATH}"
+
+RUN rpmdev-setuptree
+
+COPY support/rpm/build-rpm.sh /build-rpm.sh
+RUN chmod +x /build-rpm.sh
+
+ENTRYPOINT ["/build-rpm.sh"]

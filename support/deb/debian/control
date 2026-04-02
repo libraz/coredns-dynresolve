@@ -1,0 +1,15 @@
+Source: coredns-dynresolve
+Section: net
+Priority: optional
+Maintainer: libraz <libraz@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.6.2
+
+Package: coredns-dynresolve
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: CoreDNS with dynresolve plugin for dynamic DNS resolution
+ CoreDNS DNS server with the dynresolve plugin, which provides dynamic DNS
+ resolution driven by a REST API. An external controller pushes service state
+ via authenticated HTTP endpoints. Designed for on-premise environments
+ without etcd/consul.
