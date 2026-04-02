@@ -7,7 +7,7 @@ License:        Apache-2.0
 URL:            https://github.com/libraz/coredns-dynresolve
 Source0:        coredns-dynresolve-%{version}.tar.gz
 
-BuildRequires:  golang >= 1.25
+BuildRequires:  make
 
 %description
 CoreDNS DNS server with the dynresolve plugin, which provides dynamic DNS
@@ -26,7 +26,7 @@ make build COREDNS_VERSION=v1.12.1
 rm -rf %{buildroot}
 
 # Binary
-install -D -m 0755 coredns %{buildroot}/usr/local/bin/coredns
+install -D -m 0755 coredns %{buildroot}/usr/bin/coredns
 
 # Systemd service
 install -D -m 0644 support/systemd/coredns-dynresolve.service \
@@ -75,7 +75,7 @@ exit 0
 
 %files
 %license LICENSE
-/usr/local/bin/coredns
+/usr/bin/coredns
 %{_unitdir}/coredns.service
 %dir /etc/coredns
 %config(noreplace) /etc/coredns/Corefile
