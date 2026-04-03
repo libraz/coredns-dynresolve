@@ -388,3 +388,58 @@ func TestDefaultConfig(t *testing.T) {
 		t.Errorf("expected nil fallback IP, got %v", cfg.fallbackIP)
 	}
 }
+
+func TestParseConfig_APIPersist(t *testing.T) {
+	input := `dynresolve {
+		api listen 127.0.0.1:8080
+		api token secret
+		api persist /var/lib/coredns/state.json
+	}`
+	c := caddy.NewTestController("dns", input)
+	cfg, err := parseConfig(c)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.apiPersistPath != "/var/lib/coredns/state.json" {
+		t.Errorf("expected persist path, got %s", cfg.apiPersistPath)
+	}
+}
+
+func TestParseConfig_APIPersistMissingArg(t *testing.T) {
+	input := `dynresolve {
+		api listen 127.0.0.1:8080
+		api token secret
+		api persist
+	}`
+	c := caddy.NewTestController("dns", input)
+	_, err := parseConfig(c)
+	if err == nil {
+		t.Fatal("expected error for api persist without argument")
+	}
+}
+
+func TestParseConfig_CacheZeroDuration(t *testing.T) {
+	input := `dynresolve {
+		api listen 127.0.0.1:8080
+		api token secret
+		cache 0s
+	}`
+	c := caddy.NewTestController("dns", input)
+	_, err := parseConfig(c)
+	if err == nil {
+		t.Fatal("expected error for zero cache duration")
+	}
+}
+
+func TestParseConfig_CacheNegativeDuration(t *testing.T) {
+	input := `dynresolve {
+		api listen 127.0.0.1:8080
+		api token secret
+		cache -100ms
+	}`
+	c := caddy.NewTestController("dns", input)
+	_, err := parseConfig(c)
+	if err == nil {
+		t.Fatal("expected error for negative cache duration")
+	}
+}

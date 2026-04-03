@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -1109,5 +1110,363 @@ func TestAPI_ZoneRestriction_NoZone_AllAllowed(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("expected 200 with no zone restriction, got %d", resp.StatusCode)
+	}
+}
+
+// --- Persistence Tests ---
+
+func newTestAPIServerWithPersist(store *StateStore, zone, persistPath string) (*APIServer, *httptest.Server) {
+	cfg := apiConfig{
+		listenAddr:  "127.0.0.1:0",
+		token:       "test-token",
+		rateLimit:   rate.Limit(100),
+		zone:        zone,
+		persistPath: persistPath,
+	}
+	api := NewAPIServer(cfg, store)
+	ts := httptest.NewServer(api.server.Handler)
+	return api, ts
+}
+
+func TestAPI_Persist_PutService(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	store := NewStateStore()
+	_, ts := newTestAPIServerWithPersist(store, "service.local.", path)
+	defer ts.Close()
+
+	req, _ := http.NewRequest("PUT", ts.URL+"/v1/services/valkey", strings.NewReader(`{"type":"A","records":["10.0.0.1"],"ttl":5}`))
+	req.Header.Set("Authorization", "Bearer test-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("persist file not created: %v", err)
+	}
+
+	var state statePayload
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatalf("invalid persist file: %v", err)
+	}
+	entry, ok := state.Services["valkey"]
+	if !ok {
+		t.Fatal("expected valkey in persisted state")
+	}
+	if entry.Records[0] != "10.0.0.1" {
+		t.Errorf("expected 10.0.0.1, got %s", entry.Records[0])
+	}
+}
+
+func TestAPI_Persist_DeleteService(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	store := NewStateStore()
+	store.Put("valkey.service.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5})
+	_, ts := newTestAPIServerWithPersist(store, "service.local.", path)
+	defer ts.Close()
+
+	req, _ := http.NewRequest("DELETE", ts.URL+"/v1/services/valkey", nil)
+	req.Header.Set("Authorization", "Bearer test-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204, got %d", resp.StatusCode)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("persist file not created: %v", err)
+	}
+
+	var state statePayload
+	json.Unmarshal(data, &state)
+	if len(state.Services) != 0 {
+		t.Errorf("expected empty services after delete, got %v", state.Services)
+	}
+}
+
+func TestAPI_Persist_LoadOnStartup(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+
+	// Write a persist file.
+	initial := `{"services":{"valkey":{"type":"A","records":["10.0.0.1"],"ttl":5}}}`
+	os.WriteFile(path, []byte(initial), 0o644)
+
+	store := NewStateStore()
+	api, ts := newTestAPIServerWithPersist(store, "service.local.", path)
+	defer ts.Close()
+
+	// Load persisted state.
+	if err := api.LoadState(); err != nil {
+		t.Fatalf("LoadState error: %v", err)
+	}
+
+	// Verify state was loaded.
+	rs, ok := store.Get("valkey.service.local.")
+	if !ok {
+		t.Fatal("expected valkey to be loaded from persist file")
+	}
+	if rs.Records[0] != "10.0.0.1" {
+		t.Errorf("expected 10.0.0.1, got %s", rs.Records[0])
+	}
+}
+
+func TestAPI_Persist_FileNotExist(t *testing.T) {
+	store := NewStateStore()
+	api, ts := newTestAPIServerWithPersist(store, "service.local.", "/nonexistent/path/state.json")
+	defer ts.Close()
+
+	// LoadState should succeed when file doesn't exist.
+	if err := api.LoadState(); err != nil {
+		t.Fatalf("LoadState should not error for missing file: %v", err)
+	}
+}
+
+func TestAPI_Persist_Disabled(t *testing.T) {
+	store := NewStateStore()
+	_, ts := newTestAPIServer(store)
+	defer ts.Close()
+
+	// PUT should work without persistence.
+	req, _ := http.NewRequest("PUT", ts.URL+"/v1/services/valkey.test.", strings.NewReader(`{"type":"A","records":["10.0.0.1"],"ttl":5}`))
+	req.Header.Set("Authorization", "Bearer test-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+}
+
+func TestAPI_Persist_WriteFail_NonFatal(t *testing.T) {
+	// Use a path where writing will fail (directory doesn't exist).
+	store := NewStateStore()
+	_, ts := newTestAPIServerWithPersist(store, "service.local.", "/nonexistent/dir/state.json")
+	defer ts.Close()
+
+	// PUT should still succeed even though persist fails.
+	req, _ := http.NewRequest("PUT", ts.URL+"/v1/services/valkey", strings.NewReader(`{"type":"A","records":["10.0.0.1"],"ttl":5}`))
+	req.Header.Set("Authorization", "Bearer test-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 even with persist failure, got %d", resp.StatusCode)
+	}
+}
+
+func TestAPI_RemoveRecords_ValidatesIP(t *testing.T) {
+	store := NewStateStore()
+	store.Put("svc.service.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1", "10.0.0.2"}, TTL: 5})
+	_, ts := newTestAPIServerWithZone(store, "service.local.")
+	defer ts.Close()
+
+	// Valid IP should be accepted and remove the record.
+	req, _ := http.NewRequest("DELETE", ts.URL+"/v1/services/svc/records",
+		strings.NewReader(`{"records":["10.0.0.1"]}`))
+	req.Header.Set("Authorization", "Bearer test-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	// Verify the record was removed.
+	rs, ok := store.Get("svc.service.local.")
+	if !ok {
+		t.Fatal("expected service to exist")
+	}
+	if len(rs.Records) != 1 || rs.Records[0] != "10.0.0.2" {
+		t.Errorf("expected [10.0.0.2], got %v", rs.Records)
+	}
+}
+
+func TestAPI_RemoveRecords_InvalidIP(t *testing.T) {
+	store := NewStateStore()
+	store.Put("svc.service.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5})
+	_, ts := newTestAPIServerWithZone(store, "service.local.")
+	defer ts.Close()
+
+	req, _ := http.NewRequest("DELETE", ts.URL+"/v1/services/svc/records",
+		strings.NewReader(`{"records":["not-an-ip"]}`))
+	req.Header.Set("Authorization", "Bearer test-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", resp.StatusCode)
+	}
+}
+
+func TestAPI_ZoneApexName_Rejected(t *testing.T) {
+	store := NewStateStore()
+	_, ts := newTestAPIServerWithZone(store, "service.local.")
+	defer ts.Close()
+
+	// Using the zone name itself as a service name should be rejected.
+	req, _ := http.NewRequest("PUT", ts.URL+"/v1/services/service.local",
+		strings.NewReader(`{"type":"A","records":["10.0.0.1"],"ttl":5}`))
+	req.Header.Set("Authorization", "Bearer test-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400 for zone apex name, got %d", resp.StatusCode)
+	}
+}
+
+func TestAPI_Persist_LoadState_InvalidEntries(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+
+	// Write a persist file with one valid and one invalid entry.
+	data := `{"services":{"good":{"type":"A","records":["10.0.0.1"],"ttl":5},"bad":{"type":"AAAA","records":["::1"],"ttl":5}}}`
+	os.WriteFile(path, []byte(data), 0o644)
+
+	store := NewStateStore()
+	api, ts := newTestAPIServerWithPersist(store, "service.local.", path)
+	defer ts.Close()
+
+	// LoadState should succeed (non-fatal) but skip invalid entries.
+	err := api.LoadState()
+	if err != nil {
+		t.Fatalf("LoadState should not fail for partial invalid entries: %v", err)
+	}
+
+	// Valid entry should be loaded.
+	_, ok := store.Get("good.service.local.")
+	if !ok {
+		t.Error("expected valid entry to be loaded")
+	}
+}
+
+func TestAPI_StopPersists(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	store := NewStateStore()
+	store.Put("stop-test.service.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5})
+
+	cfg := apiConfig{
+		listenAddr:  "127.0.0.1:0",
+		token:       "test-token",
+		rateLimit:   rate.Limit(100),
+		zone:        "service.local.",
+		persistPath: path,
+	}
+	api := NewAPIServer(cfg, store)
+	if err := api.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stop should persist the state.
+	if err := api.Stop(); err != nil {
+		t.Fatalf("Stop error: %v", err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("persist file not created on stop: %v", err)
+	}
+
+	var state statePayload
+	json.Unmarshal(data, &state)
+	if _, ok := state.Services["stop-test"]; !ok {
+		t.Error("expected stop-test in persisted state after Stop()")
+	}
+}
+
+func TestAPI_AddRecords_ExceedsLimit(t *testing.T) {
+	store := NewStateStore()
+	// Pre-populate with 60 records.
+	records := make([]string, 60)
+	for i := range records {
+		records[i] = fmt.Sprintf("10.0.%d.%d", i/256, i%256)
+	}
+	store.Put("full.service.local.", RecordSet{Type: dns.TypeA, Records: records, TTL: 5})
+	_, ts := newTestAPIServerWithZone(store, "service.local.")
+	defer ts.Close()
+
+	// Try to add 10 more (total 70 > 64 limit).
+	body := `{"records":["10.1.0.1","10.1.0.2","10.1.0.3","10.1.0.4","10.1.0.5","10.1.0.6","10.1.0.7","10.1.0.8","10.1.0.9","10.1.0.10"]}`
+	req, _ := http.NewRequest("POST", ts.URL+"/v1/services/full/records", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer test-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400 for exceeding record limit, got %d", resp.StatusCode)
+	}
+}
+
+func TestAPI_PutService_ExceedsRecordLimit(t *testing.T) {
+	store := NewStateStore()
+	_, ts := newTestAPIServerWithZone(store, "service.local.")
+	defer ts.Close()
+
+	// Build a request with 65 records.
+	records := make([]string, 0, 65)
+	for i := range 65 {
+		records = append(records, fmt.Sprintf("10.0.%d.%d", i/256, i%256))
+	}
+	body := fmt.Sprintf(`{"type":"A","records":["%s"],"ttl":5}`, strings.Join(records, `","`))
+	req, _ := http.NewRequest("PUT", ts.URL+"/v1/services/too-many", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer test-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400 for exceeding record limit, got %d", resp.StatusCode)
+	}
+}
+
+func TestAPI_InvalidServiceName_Rejected(t *testing.T) {
+	store := NewStateStore()
+	_, ts := newTestAPIServerWithZone(store, "service.local.")
+	defer ts.Close()
+
+	invalidNames := []string{
+		"-leading-hyphen",
+		"trailing-hyphen-",
+		"has_underscore",
+		strings.Repeat("a", 64), // label too long
+	}
+	for _, name := range invalidNames {
+		req, _ := http.NewRequest("PUT", ts.URL+"/v1/services/"+name,
+			strings.NewReader(`{"type":"A","records":["10.0.0.1"],"ttl":5}`))
+		req.Header.Set("Authorization", "Bearer test-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("name %q: %v", name, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("name %q: expected 400, got %d", name, resp.StatusCode)
+		}
 	}
 }

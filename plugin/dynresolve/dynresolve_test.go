@@ -266,15 +266,30 @@ func TestServeDNS_PanicRecovery(t *testing.T) {
 	req.SetQuestion("panic.local.", dns.TypeA)
 	rec := dnstest.NewRecorder(&test.ResponseWriter{})
 
-	// Should not panic.
+	// Should not panic, and should return SERVFAIL.
+	var code int
+	var err error
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
 				t.Fatalf("ServeDNS panicked: %v", r)
 			}
 		}()
-		handler.ServeDNS(context.TODO(), rec, req)
+		code, err = handler.ServeDNS(context.TODO(), rec, req)
 	}()
+
+	if code != dns.RcodeServerFailure {
+		t.Errorf("expected SERVFAIL (%d), got %d", dns.RcodeServerFailure, code)
+	}
+	if err == nil {
+		t.Error("expected non-nil error from panic recovery")
+	}
+	if rec.Msg == nil {
+		t.Fatal("expected SERVFAIL response message to be written")
+	}
+	if rec.Msg.Rcode != dns.RcodeServerFailure {
+		t.Errorf("expected response rcode SERVFAIL, got %d", rec.Msg.Rcode)
+	}
 }
 
 func TestServeDNS_ResponseAuthoritative(t *testing.T) {

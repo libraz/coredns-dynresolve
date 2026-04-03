@@ -3,6 +3,8 @@
 package dynresolve
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/miekg/dns"
@@ -66,6 +68,64 @@ func TestValidateServiceEntry_CaseInsensitiveType(t *testing.T) {
 	_, err := validateServiceEntry("svc.local", serviceEntry{Type: "a", Records: []string{"10.0.0.1"}, TTL: 5})
 	if err != nil {
 		t.Fatalf("expected lowercase 'a' to be accepted: %v", err)
+	}
+}
+
+func TestValidateServiceEntry_TooManyRecords(t *testing.T) {
+	records := make([]string, maxRecordsPerService+1)
+	for i := range records {
+		records[i] = "10.0." + strings.Repeat("0", 0) + fmt.Sprintf("%d.%d", i/256, i%256)
+	}
+	_, err := validateServiceEntry("svc.local", serviceEntry{Type: "A", Records: records, TTL: 5})
+	if err == nil {
+		t.Errorf("expected error for %d records (max %d)", len(records), maxRecordsPerService)
+	}
+}
+
+func TestValidateServiceName_Valid(t *testing.T) {
+	valid := []string{"valkey", "web-server", "svc01", "a", "my-app-v2"}
+	for _, name := range valid {
+		if err := validateServiceName(name); err != nil {
+			t.Errorf("validateServiceName(%q) = %v, want nil", name, err)
+		}
+	}
+}
+
+func TestValidateServiceName_Invalid(t *testing.T) {
+	invalid := []struct {
+		name string
+		desc string
+	}{
+		{"", "empty"},
+		{"-bad", "leading hyphen"},
+		{"bad-", "trailing hyphen"},
+		{"bad_name", "underscore"},
+		{"bad name", "space"},
+		{strings.Repeat("a", 64), "label too long (64)"},
+		{"good." + strings.Repeat("a", 64), "second label too long"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.desc, func(t *testing.T) {
+			if err := validateServiceName(tc.name); err == nil {
+				t.Errorf("validateServiceName(%q) = nil, want error (%s)", tc.name, tc.desc)
+			}
+		})
+	}
+}
+
+func TestValidateServiceName_MaxLength(t *testing.T) {
+	// 253 characters is the max FQDN length.
+	long := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 61)
+	if len(long) != 253 {
+		t.Fatalf("expected length 253, got %d", len(long))
+	}
+	if err := validateServiceName(long); err != nil {
+		t.Errorf("expected 253-char name to be valid: %v", err)
+	}
+
+	tooLong := long + "e"
+	if err := validateServiceName(tooLong); err == nil {
+		t.Error("expected 254-char name to be rejected")
 	}
 }
 

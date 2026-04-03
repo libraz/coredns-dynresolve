@@ -104,6 +104,34 @@ func TestStateStore_ReplaceAll(t *testing.T) {
 	}
 }
 
+func TestStateStore_ReplaceAll_DeepCopy(t *testing.T) {
+	s := NewStateStore()
+	input := map[string]RecordSet{
+		"svc.local.": {Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5},
+	}
+	s.ReplaceAll(input)
+
+	// Mutate the input map after ReplaceAll.
+	input["svc.local."] = RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.99"}, TTL: 99}
+	input["new.local."] = RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.2"}, TTL: 5}
+
+	// Store should be unchanged.
+	got, ok := s.Get("svc.local.")
+	if !ok {
+		t.Fatal("expected entry to exist")
+	}
+	if got.Records[0] != "10.0.0.1" {
+		t.Errorf("store was mutated via input map: got %s", got.Records[0])
+	}
+	if got.TTL != 5 {
+		t.Errorf("store TTL was mutated: got %d", got.TTL)
+	}
+	_, ok = s.Get("new.local.")
+	if ok {
+		t.Error("store was mutated via input map: new entry appeared")
+	}
+}
+
 func TestStateStore_AddRecords_NewService(t *testing.T) {
 	s := NewStateStore()
 	rs := s.AddRecords("svc.local.", []string{"10.0.0.1"}, 5)

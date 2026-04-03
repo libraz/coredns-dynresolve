@@ -153,6 +153,7 @@ dig @127.0.0.1 valkey.service.local A +short
 | `api allow <cidrs...>` | 全許可 | 許可クライアントCIDR（例: `127.0.0.0/8 10.0.0.0/8`） |
 | `api rate-limit <n>` | `10` | 書き込みリクエスト/秒の上限 |
 | `api tls <cert> <key>` | — | TLS証明書と鍵のパス。HTTPS有効化（TLS 1.2+） |
+| `api persist <path>` | — | 状態永続化ファイルパス。書き込み操作ごとにディスクに保存（atomic write）。起動時にファイルが存在すれば復元する。デフォルト無効（インメモリのみ） |
 
 ### API エンドポイント
 
@@ -243,6 +244,7 @@ dig @127.0.0.1 valkey.service.local A +short
 
 | 原則 | 内容 |
 |---|---|
+| Persist-safe | 永続化ファイルへの書き込み失敗はログ出力のみ。APIレスポンスに影響しない |
 | Fail-safe | ソース障害時はstaleデータまたはfallback IPで応答継続。DNSは停止しない |
 | Non-blocking | ServeDNS はインメモリ StateStore のみ参照。HTTP I/Oは別goroutineで実行 |
 | Panic-safe | ServeDNS に `recover()` を含む。プラグインのバグでCoreDNSがクラッシュしない |
@@ -275,6 +277,8 @@ infra.local {
 | 認証 | `api token` で `Authorization: Bearer <token>` ヘッダーを要求。定数時間比較。不正は 401 |
 | レートリミット | `api rate-limit <n>` で書き込み操作を秒間N件に制限。超過は 429 |
 | ゾーン制限 | サービス名はCoreDNSのserver blockゾーンに自動的にスコープされる。短縮名にゾーンサフィックスを自動付加 |
+| 名前検証 | サービス名はDNSラベル規則に準拠（`[a-z0-9-]`、ラベル1-63文字、FQDN最大253文字） |
+| レコード上限 | 1サービスあたり最大64件のAレコード。超過は 400 で拒否 |
 | ボディサイズ | 単一サービス 1MB / 一括更新 10MB |
 | 監査ログ | 全書き込み操作（PUT/POST/DELETE）をソースIP・サービス名・レコード値付きでログ出力 |
 
@@ -336,7 +340,7 @@ make test
 
 ### 結合テスト
 
-36テスト。実際のCoreDNSプロセスを起動し `dns.Exchange` + HTTP で検証する。
+39テスト。実際のCoreDNSプロセスを起動し `dns.Exchange` + HTTP で検証する。
 
 ```bash
 make build
@@ -352,6 +356,7 @@ make integration-test
 | セキュリティ | 認証必須、不正トークン、不正IP、不正type |
 | 並行性 | 並列クエリ、API書き込み+DNS読み取りの同時実行 |
 | スケール | 1サービス50レコード、200サービス一括 |
+| 永続化 | PUT時ファイル作成、再起動時復元、削除時ファイル更新 |
 | エッジケース | 大文字小文字、非対応クエリタイプ、クロス汚染、デフォルトTTL |
 
 `integration` ビルドタグで分離。CIでは除外、ローカル検証専用。

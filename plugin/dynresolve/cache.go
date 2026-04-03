@@ -17,17 +17,58 @@ type cacheEntry struct {
 // Cache provides a per-name TTL cache with stale serving support.
 // Entries that have expired are still returned as stale, allowing
 // callers to use them as a fallback when the source is unavailable.
+// Entries older than 10x TTL are evicted by a background goroutine.
 type Cache struct {
 	mu      sync.RWMutex
 	entries map[string]cacheEntry
 	ttl     time.Duration
+	stop    chan struct{}
 }
 
-// NewCache creates a new cache with the given TTL.
+// evictAge is the multiplier of TTL after which stale entries are evicted.
+const evictAge = 10
+
+// NewCache creates a new cache with the given TTL and starts a background
+// eviction goroutine. Call Stop() to release resources.
 func NewCache(ttl time.Duration) *Cache {
-	return &Cache{
+	c := &Cache{
 		entries: make(map[string]cacheEntry),
 		ttl:     ttl,
+		stop:    make(chan struct{}),
+	}
+	go c.evictLoop()
+	return c
+}
+
+// Stop terminates the background eviction goroutine.
+func (c *Cache) Stop() {
+	close(c.stop)
+}
+
+// evictLoop periodically removes entries older than evictAge * TTL.
+func (c *Cache) evictLoop() {
+	interval := max(time.Duration(evictAge)*c.ttl, time.Second)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.stop:
+			return
+		case <-ticker.C:
+			c.evict()
+		}
+	}
+}
+
+// evict removes entries older than evictAge * TTL.
+func (c *Cache) evict() {
+	maxAge := time.Duration(evictAge) * c.ttl
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, entry := range c.entries {
+		if time.Since(entry.created) > maxAge {
+			delete(c.entries, key)
+		}
 	}
 }
 

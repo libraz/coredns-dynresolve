@@ -120,8 +120,15 @@ func (s *StateStore) RemoveRecords(name string, records []string) (RecordSet, bo
 }
 
 // ReplaceAll atomically replaces the entire service map.
+// The input map is deep-copied to prevent the caller from mutating internal state.
 func (s *StateStore) ReplaceAll(services map[string]RecordSet) {
+	cp := make(map[string]RecordSet, len(services))
+	for k, v := range services {
+		recs := make([]string, len(v.Records))
+		copy(recs, v.Records)
+		cp[k] = RecordSet{Type: v.Type, Records: recs, TTL: v.TTL}
+	}
 	s.mu.Lock()
-	s.services = services
+	s.services = cp
 	s.mu.Unlock()
 }

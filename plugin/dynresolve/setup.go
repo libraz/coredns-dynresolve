@@ -47,18 +47,20 @@ func setup(c *caddy.Controller) error {
 		tlsCert:     cfg.apiTLSCert,
 		tlsKey:      cfg.apiTLSKey,
 		zone:        dnsserver.GetConfig(c).Zone,
+		persistPath: cfg.apiPersistPath,
 	}
 	apiServer := NewAPIServer(apiCfg, store)
 
 	c.OnStartup(func() error {
+		if err := apiServer.LoadState(); err != nil {
+			return err
+		}
 		return apiServer.Start()
 	})
 
 	c.OnShutdown(func() error {
-		if err := apiServer.Stop(); err != nil {
-			log.Errorf("failed to stop API server: %v", err)
-		}
-		return nil
+		cache.Stop()
+		return apiServer.Stop()
 	})
 
 	dnsserver.GetConfig(c).AddPlugin(func(next plugin.Handler) plugin.Handler {
@@ -81,6 +83,7 @@ type config struct {
 	apiRateLimit    float64
 	apiTLSCert      string
 	apiTLSKey       string
+	apiPersistPath  string
 }
 
 // defaultConfig returns the configuration with default values.
@@ -123,6 +126,9 @@ func parseConfig(c *caddy.Controller) (config, error) {
 				dur, err := time.ParseDuration(args[0])
 				if err != nil {
 					return cfg, c.Errf("invalid cache duration %q: %v", args[0], err)
+				}
+				if dur <= 0 {
+					return cfg, c.Errf("cache duration must be positive, got %q", args[0])
 				}
 				cfg.cacheTTL = dur
 
@@ -224,6 +230,12 @@ func parseAPIDirective(cfg *config, args []string) error {
 		}
 		cfg.apiTLSCert = args[1]
 		cfg.apiTLSKey = args[2]
+
+	case "persist":
+		if len(args) != 2 {
+			return fmt.Errorf("api persist requires exactly 1 argument")
+		}
+		cfg.apiPersistPath = args[1]
 
 	default:
 		return fmt.Errorf("unknown api sub-directive %q", args[0])

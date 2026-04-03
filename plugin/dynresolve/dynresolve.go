@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"runtime/debug"
 
 	"github.com/coredns/coredns/plugin"
 	"github.com/coredns/coredns/request"
@@ -28,11 +29,19 @@ func (d *DynResolve) Name() string { return pluginName }
 // ServeDNS implements the plugin.Handler interface.
 // It resolves A record queries from the external state, with a fallback
 // chain of: fresh state -> stale cache -> fallback IP -> next plugin.
-func (d *DynResolve) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
+func (d *DynResolve) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) (rcode int, err error) {
 	// Panic recovery to protect CoreDNS stability.
 	defer func() {
 		if rec := recover(); rec != nil {
-			log.Errorf("recovered panic in ServeDNS: %v", rec)
+			log.Errorf("recovered panic in ServeDNS: %v\n%s", rec, debug.Stack())
+			func() {
+				defer func() { recover() }() //nolint:errcheck
+				m := new(dns.Msg)
+				m.SetRcode(r, dns.RcodeServerFailure)
+				w.WriteMsg(m) //nolint:errcheck
+			}()
+			rcode = dns.RcodeServerFailure
+			err = fmt.Errorf("internal panic: %v", rec)
 		}
 	}()
 

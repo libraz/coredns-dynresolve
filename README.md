@@ -153,6 +153,7 @@ dig @127.0.0.1 valkey.service.local A +short
 | `api allow <cidrs...>` | allow all | Allowed client CIDRs (e.g., `127.0.0.0/8 10.0.0.0/8`) |
 | `api rate-limit <n>` | `10` | Maximum write requests per second |
 | `api tls <cert> <key>` | — | TLS certificate and key paths. Enables HTTPS (TLS 1.2+) |
+| `api persist <path>` | — | File path for state persistence. On each write, state is saved to disk (atomic write). On startup, state is restored from this file if it exists. Disabled by default (in-memory only) |
 
 ### API Endpoints
 
@@ -245,6 +246,7 @@ Used by `POST /v1/services/{name}/records` (add) and `DELETE /v1/services/{name}
 
 | Principle | Detail |
 |---|---|
+| Persist-safe | Write errors to the persist file are logged but do not affect API responses |
 | Fail-safe | Serves stale data or fallback IP on source failure. DNS never stops responding |
 | Non-blocking | ServeDNS reads from in-memory StateStore only. HTTP I/O runs in a separate goroutine |
 | Panic-safe | ServeDNS includes `recover()`. Plugin bugs do not crash CoreDNS |
@@ -277,6 +279,8 @@ infra.local {
 | Authentication | `api token` requires `Authorization: Bearer <token>` header. Constant-time comparison. Invalid tokens receive 401 |
 | Rate limiting | `api rate-limit <n>` limits write operations per second. Excess requests receive 429 |
 | Zone enforcement | Service names are automatically scoped to the CoreDNS server block zone. Short names are expanded with the zone suffix |
+| Name validation | Service names must be valid DNS labels (`[a-z0-9-]`, 1-63 chars per label, max 253 chars total) |
+| Record limit | Maximum 64 A records per service. Excess records are rejected with 400 |
 | Body size | 1 MB (single service) / 10 MB (bulk state) |
 | Audit logging | All write operations (PUT/POST/DELETE) are logged with source IP, service name, and record values |
 
@@ -338,7 +342,7 @@ Covers: config parsing, validation, cache, fallback chain, panic recovery, API h
 
 ### Integration Tests
 
-36 tests. Starts a real CoreDNS process and verifies the full stack via `dns.Exchange` and HTTP.
+39 tests. Starts a real CoreDNS process and verifies the full stack via `dns.Exchange` and HTTP.
 
 ```bash
 make build
@@ -354,6 +358,7 @@ make integration-test
 | Security | Auth required, wrong token, invalid IP, invalid type |
 | Concurrency | Parallel queries, concurrent API writes + DNS reads |
 | Scale | 50 records per service, 200 services bulk |
+| Persistence | PUT creates file, restore on restart, delete updates file |
 | Edge cases | Case sensitivity, unsupported query types, cross-contamination, default TTL |
 
 Integration tests use the `integration` build tag and are excluded from CI.

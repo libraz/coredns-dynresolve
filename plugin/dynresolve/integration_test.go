@@ -845,6 +845,151 @@ func TestIntegration_AddRecords_EmptyRecords(t *testing.T) {
 	}
 }
 
+// --- Persistence ---
+
+// setupEnvWithPersist creates a test environment with persistence enabled.
+func setupEnvWithPersist(t *testing.T) (*testEnv, string) {
+	t.Helper()
+
+	dir := t.TempDir()
+	coreFile := filepath.Join(dir, "Corefile")
+	persistPath := filepath.Join(dir, "state.json")
+
+	port := freePort(t)
+	apiPort := freeTCPPort(t)
+	token := "integration-test-token"
+
+	corefile := fmt.Sprintf(`service.local:%d {
+    dynresolve {
+        api listen 127.0.0.1:%d
+        api token %s
+        api allow 127.0.0.0/8
+        api rate-limit 50
+        api persist %s
+        ttl 5
+        cache 50ms
+        fallback 10.0.0.1
+    }
+    errors
+}
+`, port, apiPort, token, persistPath)
+	if err := os.WriteFile(coreFile, []byte(corefile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binaryPath := findBinary(t)
+	cmd := exec.Command(binaryPath, "-conf", coreFile)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to start CoreDNS: %v", err)
+	}
+
+	env := &testEnv{
+		t:        t,
+		dir:      dir,
+		port:     port,
+		apiPort:  apiPort,
+		apiToken: token,
+		cmd:      cmd,
+	}
+
+	waitForServer(t, port)
+	waitForHTTP(t, apiPort, token)
+
+	return env, persistPath
+}
+
+func TestIntegration_Persist_PutCreatesFile(t *testing.T) {
+	env, persistPath := setupEnvWithPersist(t)
+	defer env.teardown()
+
+	env.seed("persist-test", "10.0.0.42")
+
+	// Verify persist file was created.
+	data, err := os.ReadFile(persistPath)
+	if err != nil {
+		t.Fatalf("persist file not created: %v", err)
+	}
+
+	var state struct {
+		Services map[string]json.RawMessage `json:"services"`
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatalf("invalid persist file JSON: %v", err)
+	}
+	if _, ok := state.Services["persist-test"]; !ok {
+		t.Errorf("expected persist-test in state file, got keys: %v", state.Services)
+	}
+}
+
+func TestIntegration_Persist_RestoreOnRestart(t *testing.T) {
+	env, persistPath := setupEnvWithPersist(t)
+
+	// Write data via API.
+	env.seed("restore-svc", "10.0.0.99")
+
+	// Verify data is resolvable.
+	r := env.query("restore-svc.service.local", dns.TypeA)
+	assertRcode(t, r, dns.RcodeSuccess)
+	assertARecord(t, r, 0, "10.0.0.99")
+
+	// Verify persist file exists.
+	if _, err := os.ReadFile(persistPath); err != nil {
+		t.Fatalf("persist file not found: %v", err)
+	}
+
+	// Stop CoreDNS.
+	env.teardown()
+
+	// Restart with same Corefile (same ports).
+	coreFile := filepath.Join(env.dir, "Corefile")
+	binaryPath := findBinary(t)
+	cmd := exec.Command(binaryPath, "-conf", coreFile)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to restart CoreDNS: %v", err)
+	}
+	env.cmd = cmd
+	defer env.teardown()
+
+	waitForServer(t, env.port)
+	waitForHTTP(t, env.apiPort, env.apiToken)
+
+	// Verify data was restored from persist file.
+	r = env.query("restore-svc.service.local", dns.TypeA)
+	assertRcode(t, r, dns.RcodeSuccess)
+	assertARecord(t, r, 0, "10.0.0.99")
+}
+
+func TestIntegration_Persist_DeleteUpdatesFile(t *testing.T) {
+	env, persistPath := setupEnvWithPersist(t)
+	defer env.teardown()
+
+	env.seed("del-persist", "10.0.0.50")
+
+	// Delete the service.
+	status, _ := env.apiDo("DELETE", "/v1/services/del-persist", "")
+	if status != http.StatusNoContent {
+		t.Fatalf("expected 204, got %d", status)
+	}
+
+	// Verify persist file reflects deletion.
+	data, err := os.ReadFile(persistPath)
+	if err != nil {
+		t.Fatalf("persist file read error: %v", err)
+	}
+
+	var state struct {
+		Services map[string]json.RawMessage `json:"services"`
+	}
+	json.Unmarshal(data, &state)
+	if _, ok := state.Services["del-persist"]; ok {
+		t.Error("expected del-persist to be removed from persist file")
+	}
+}
+
 // --- Helpers ---
 
 func findBinary(t *testing.T) string {

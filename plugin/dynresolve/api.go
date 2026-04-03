@@ -11,7 +11,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
@@ -19,9 +21,10 @@ import (
 )
 
 const (
-	maxBodySingle = 1 << 20  // 1 MB for single service PUT
-	maxBodyBulk   = 10 << 20 // 10 MB for bulk state PUT
-	shutdownGrace = 5 * time.Second
+	maxBodySingle        = 1 << 20  // 1 MB for single service PUT
+	maxBodyBulk          = 10 << 20 // 10 MB for bulk state PUT
+	shutdownGrace        = 5 * time.Second
+	maxRecordsPerService = 64 // maximum A records per service
 )
 
 // apiConfig holds the configuration for the REST API server.
@@ -33,6 +36,7 @@ type apiConfig struct {
 	tlsCert     string
 	tlsKey      string
 	zone        string // FQDN with trailing dot (e.g., "service.local.")
+	persistPath string // optional: file path for state persistence
 }
 
 // APIServer provides an HTTP REST API for reading and writing DNS state.
@@ -45,6 +49,8 @@ type APIServer struct {
 	tlsCert     string
 	tlsKey      string
 	zone        string // FQDN with trailing dot
+	persistPath string
+	persistMu   sync.Mutex
 	ln          net.Listener
 }
 
@@ -54,10 +60,11 @@ func NewAPIServer(cfg apiConfig, store *StateStore) *APIServer {
 		store:       store,
 		token:       cfg.token,
 		allowedNets: cfg.allowedNets,
-		limiter:     rate.NewLimiter(cfg.rateLimit, int(cfg.rateLimit)),
+		limiter:     rate.NewLimiter(cfg.rateLimit, max(int(cfg.rateLimit), 1)),
 		tlsCert:     cfg.tlsCert,
 		tlsKey:      cfg.tlsKey,
 		zone:        cfg.zone,
+		persistPath: cfg.persistPath,
 	}
 
 	mux := http.NewServeMux()
@@ -121,11 +128,106 @@ func (s *APIServer) Start() error {
 	return nil
 }
 
-// Stop gracefully shuts down the API server.
+// Stop gracefully shuts down the API server and persists final state.
 func (s *APIServer) Stop() error {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
-	return s.server.Shutdown(ctx)
+	err := s.server.Shutdown(ctx)
+	s.persistState()
+	return err
+}
+
+// persistState writes the current state to disk if persistence is configured.
+// Errors are logged but do not affect API responses (non-fatal).
+func (s *APIServer) persistState() {
+	if s.persistPath == "" {
+		return
+	}
+
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
+	services := s.store.GetAll()
+	payload := statePayload{
+		Services: make(map[string]serviceEntry, len(services)),
+	}
+	for name, rs := range services {
+		shortName := s.toShortName(name)
+		payload.Services[shortName] = serviceEntry{
+			Type:    "A",
+			Records: rs.Records,
+			TTL:     rs.TTL,
+		}
+	}
+
+	data, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		log.Errorf("persist: marshal error: %v", err)
+		return
+	}
+
+	tmp := s.persistPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		log.Errorf("persist: write error: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, s.persistPath); err != nil {
+		log.Errorf("persist: rename error: %v", err)
+		if removeErr := os.Remove(tmp); removeErr != nil {
+			log.Errorf("persist: failed to remove temp file: %v", removeErr)
+		}
+	}
+}
+
+// LoadState loads persisted state from disk into the store.
+// Returns nil if the file does not exist. Errors are returned (fatal on startup).
+func (s *APIServer) LoadState() error {
+	if s.persistPath == "" {
+		return nil
+	}
+
+	data, err := os.ReadFile(s.persistPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("persist: read %s: %w", s.persistPath, err)
+	}
+
+	var state statePayload
+	if err := json.Unmarshal(data, &state); err != nil {
+		return fmt.Errorf("persist: parse %s: %w", s.persistPath, err)
+	}
+
+	services := make(map[string]RecordSet, len(state.Services))
+	var skipped int
+	for name, entry := range state.Services {
+		rs, err := validateServiceEntry(name, entry)
+		if err != nil {
+			log.Warningf("persist: skipping invalid entry %q: %v", name, err)
+			skipped++
+			continue
+		}
+		fqdn := s.toFQDN(name)
+		if fqdn == "" {
+			log.Warningf("persist: skipping invalid name %q", name)
+			skipped++
+			continue
+		}
+		services[fqdn] = rs
+	}
+
+	if len(services) > 0 {
+		s.store.ReplaceAll(services)
+	}
+	total := len(state.Services)
+	if skipped > 0 {
+		log.Warningf("persist: loaded %d/%d services from %s (skipped %d invalid)", len(services), total, s.persistPath, skipped)
+	} else {
+		log.Infof("persist: loaded %d/%d services from %s (skipped %d invalid)", len(services), total, s.persistPath, skipped)
+	}
+
+	return nil
 }
 
 // --- Middleware ---
@@ -216,16 +318,29 @@ func (s *APIServer) inZone(fqdn string) bool {
 }
 
 // toFQDN converts a short name (e.g., "valkey") to an FQDN (e.g., "valkey.service.local.").
+// Returns "" if the name is invalid (empty, zone-apex, or fails DNS label validation).
 // If no zone is configured, falls back to normalizeName.
 func (s *APIServer) toFQDN(shortName string) string {
 	shortName = strings.ToLower(strings.TrimSpace(shortName))
+	if shortName == "" {
+		return ""
+	}
 	if s.zone == "" {
+		if validateServiceName(shortName) != nil {
+			return ""
+		}
 		return normalizeName(shortName)
 	}
 	// Strip zone suffix if already present (accept both short and full names).
 	zoneDotless := strings.TrimSuffix(s.zone, ".")
 	shortName = strings.TrimSuffix(shortName, ".")
 	shortName = strings.TrimSuffix(shortName, "."+zoneDotless)
+	if shortName == "" || shortName == zoneDotless {
+		return ""
+	}
+	if validateServiceName(shortName) != nil {
+		return ""
+	}
 	return shortName + "." + s.zone
 }
 
@@ -258,6 +373,10 @@ func (s *APIServer) handleListServices(w http.ResponseWriter, _ *http.Request) {
 
 func (s *APIServer) handleGetService(w http.ResponseWriter, r *http.Request) {
 	fqdn := s.toFQDN(r.PathValue("name"))
+	if fqdn == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid service name")
+		return
+	}
 	rs, ok := s.store.Get(fqdn)
 	if !ok {
 		writeJSONError(w, http.StatusNotFound, "service not found")
@@ -295,6 +414,10 @@ func (s *APIServer) handlePutService(w http.ResponseWriter, r *http.Request) {
 	}
 
 	fqdn := s.toFQDN(name)
+	if fqdn == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid service name")
+		return
+	}
 	if !s.inZone(fqdn) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("name %q is outside the configured zone", name))
 		return
@@ -302,6 +425,7 @@ func (s *APIServer) handlePutService(w http.ResponseWriter, r *http.Request) {
 	s.store.Put(fqdn, rs)
 
 	log.Infof("API PUT %s records=%v from %s", fqdn, rs.Records, r.RemoteAddr)
+	s.persistState()
 
 	writeJSON(w, http.StatusOK, apiServiceResponse{
 		Name:    s.toShortName(fqdn),
@@ -314,6 +438,10 @@ func (s *APIServer) handlePutService(w http.ResponseWriter, r *http.Request) {
 
 func (s *APIServer) handleDeleteService(w http.ResponseWriter, r *http.Request) {
 	fqdn := s.toFQDN(r.PathValue("name"))
+	if fqdn == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid service name")
+		return
+	}
 	if !s.inZone(fqdn) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("name %q is outside the configured zone", r.PathValue("name")))
 		return
@@ -325,6 +453,7 @@ func (s *APIServer) handleDeleteService(w http.ResponseWriter, r *http.Request) 
 	}
 
 	log.Infof("API DELETE %s from %s", fqdn, r.RemoteAddr)
+	s.persistState()
 
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -348,10 +477,10 @@ func (s *APIServer) handleAddRecords(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var validated []string
-	for _, r := range req.Records {
-		ip := net.ParseIP(r)
+	for _, rec := range req.Records {
+		ip := net.ParseIP(rec)
 		if ip == nil || ip.To4() == nil {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid IPv4 address %q", r))
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid IPv4 address %q", rec))
 			return
 		}
 		validated = append(validated, ip.To4().String())
@@ -359,13 +488,39 @@ func (s *APIServer) handleAddRecords(w http.ResponseWriter, r *http.Request) {
 
 	name := r.PathValue("name")
 	fqdn := s.toFQDN(name)
+	if fqdn == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid service name")
+		return
+	}
 	if !s.inZone(fqdn) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("name %q is outside the configured zone", name))
 		return
 	}
+	// Check record count limit before adding.
+	if existing, ok := s.store.Get(fqdn); ok {
+		seen := make(map[string]bool, len(existing.Records))
+		for _, r := range existing.Records {
+			seen[r] = true
+		}
+		adding := 0
+		for _, v := range validated {
+			if !seen[v] {
+				adding++
+			}
+		}
+		if len(existing.Records)+adding > maxRecordsPerService {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("would exceed maximum %d records per service (current: %d, adding: %d)", maxRecordsPerService, len(existing.Records), adding))
+			return
+		}
+	} else if len(validated) > maxRecordsPerService {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("too many records: %d exceeds maximum %d", len(validated), maxRecordsPerService))
+		return
+	}
+
 	rs := s.store.AddRecords(fqdn, validated, req.TTL)
 
 	log.Infof("API POST %s/records added=%v from %s", fqdn, validated, r.RemoteAddr)
+	s.persistState()
 
 	writeJSON(w, http.StatusOK, apiServiceResponse{
 		Name:    s.toShortName(fqdn),
@@ -394,13 +549,27 @@ func (s *APIServer) handleRemoveRecords(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	var normalized []string
+	for _, rec := range req.Records {
+		ip := net.ParseIP(rec)
+		if ip == nil || ip.To4() == nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid IPv4 address %q", rec))
+			return
+		}
+		normalized = append(normalized, ip.To4().String())
+	}
+
 	name := r.PathValue("name")
 	fqdn := s.toFQDN(name)
+	if fqdn == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid service name")
+		return
+	}
 	if !s.inZone(fqdn) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("name %q is outside the configured zone", name))
 		return
 	}
-	rs, found, deleted := s.store.RemoveRecords(fqdn, req.Records)
+	rs, found, deleted := s.store.RemoveRecords(fqdn, normalized)
 
 	if !found {
 		writeJSONError(w, http.StatusNotFound, "service not found")
@@ -408,6 +577,7 @@ func (s *APIServer) handleRemoveRecords(w http.ResponseWriter, r *http.Request) 
 	}
 
 	log.Infof("API DELETE %s/records removed=%v from %s", fqdn, req.Records, r.RemoteAddr)
+	s.persistState()
 
 	if deleted {
 		w.WriteHeader(http.StatusNoContent)
@@ -444,6 +614,10 @@ func (s *APIServer) handlePutState(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		fqdn := s.toFQDN(name)
+		if fqdn == "" {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid service name %q", name))
+			return
+		}
 		if !s.inZone(fqdn) {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("name %q is outside the configured zone", name))
 			return
@@ -454,6 +628,7 @@ func (s *APIServer) handlePutState(w http.ResponseWriter, r *http.Request) {
 	s.store.ReplaceAll(services)
 
 	log.Infof("API PUT /v1/state count=%d from %s", len(services), r.RemoteAddr)
+	s.persistState()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"zone":  strings.TrimSuffix(s.zone, "."),

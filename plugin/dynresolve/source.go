@@ -7,10 +7,17 @@ package dynresolve
 import (
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 
 	"github.com/miekg/dns"
 )
+
+// maxDNSNameLen is the maximum length of a fully qualified domain name.
+const maxDNSNameLen = 253
+
+// dnsLabelRe matches valid DNS label characters (RFC 1123).
+var dnsLabelRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 
 // Source provides DNS record lookup from an external state.
 type Source interface {
@@ -59,11 +66,38 @@ func validateServiceEntry(name string, entry serviceEntry) (RecordSet, error) {
 		return RecordSet{}, fmt.Errorf("no valid records for %q", name)
 	}
 
+	if len(validRecords) > maxRecordsPerService {
+		return RecordSet{}, fmt.Errorf("too many records for %q: %d exceeds maximum %d", name, len(validRecords), maxRecordsPerService)
+	}
+
 	return RecordSet{
 		Type:    dns.TypeA,
 		Records: validRecords,
 		TTL:     entry.TTL,
 	}, nil
+}
+
+// validateServiceName checks that the name is a valid DNS label (short name)
+// or a valid dotted name. Each label must be 1-63 characters, containing only
+// lowercase alphanumeric and hyphens. Total FQDN must not exceed 253 characters.
+func validateServiceName(name string) error {
+	name = strings.ToLower(strings.TrimSpace(name))
+	name = strings.TrimSuffix(name, ".")
+	if name == "" {
+		return fmt.Errorf("service name must not be empty")
+	}
+	if len(name) > maxDNSNameLen {
+		return fmt.Errorf("service name %q exceeds maximum DNS name length (%d)", name, maxDNSNameLen)
+	}
+	for label := range strings.SplitSeq(name, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return fmt.Errorf("DNS label %q must be 1-63 characters", label)
+		}
+		if !dnsLabelRe.MatchString(label) {
+			return fmt.Errorf("DNS label %q contains invalid characters", label)
+		}
+	}
+	return nil
 }
 
 // normalizeName converts a name to a lowercase FQDN with trailing dot.
