@@ -8,7 +8,7 @@ Type=simple
 User=coredns
 Group=coredns
 
-ExecStart=/usr/local/bin/coredns -conf /etc/coredns/Corefile
+ExecStart=/usr/bin/coredns -conf /etc/coredns/Corefile
 ExecReload=/bin/kill -SIGUSR1 $MAINPID
 
 Restart=on-failure
