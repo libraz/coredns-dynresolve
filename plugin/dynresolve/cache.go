@@ -18,11 +18,15 @@ type cacheEntry struct {
 // Entries that have expired are still returned as stale, allowing
 // callers to use them as a fallback when the source is unavailable.
 // Entries older than 10x TTL are evicted by a background goroutine.
+// The cache also tracks names that have ever been cached, so that
+// fallback IP can be scoped to known names only.
 type Cache struct {
-	mu      sync.RWMutex
-	entries map[string]cacheEntry
-	ttl     time.Duration
-	stop    chan struct{}
+	mu       sync.RWMutex
+	entries  map[string]cacheEntry
+	known    map[string]bool // names ever cached (survives eviction)
+	ttl      time.Duration
+	stop     chan struct{}
+	stopOnce sync.Once
 }
 
 // evictAge is the multiplier of TTL after which stale entries are evicted.
@@ -33,6 +37,7 @@ const evictAge = 10
 func NewCache(ttl time.Duration) *Cache {
 	c := &Cache{
 		entries: make(map[string]cacheEntry),
+		known:   make(map[string]bool),
 		ttl:     ttl,
 		stop:    make(chan struct{}),
 	}
@@ -41,8 +46,9 @@ func NewCache(ttl time.Duration) *Cache {
 }
 
 // Stop terminates the background eviction goroutine.
+// Safe to call multiple times (e.g., during CoreDNS config reload).
 func (c *Cache) Stop() {
-	close(c.stop)
+	c.stopOnce.Do(func() { close(c.stop) })
 }
 
 // evictLoop periodically removes entries older than evictAge * TTL.
@@ -98,7 +104,19 @@ func (c *Cache) Set(name string, qtype uint16, rs RecordSet) {
 
 	c.mu.Lock()
 	c.entries[key] = cacheEntry{rs: rs, created: time.Now()}
+	c.known[key] = true
 	c.mu.Unlock()
+}
+
+// Known reports whether the given name and query type have ever been cached.
+// This survives cache eviction and is used to scope fallback IP to names
+// that dynresolve has previously resolved.
+func (c *Cache) Known(name string, qtype uint16) bool {
+	key := cacheKey(name, qtype)
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.known[key]
 }
 
 // cacheKey builds a cache key from the name and query type.

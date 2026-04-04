@@ -212,7 +212,8 @@ func TestServeDNS_StaleCacheFallback(t *testing.T) {
 	}
 }
 
-func TestServeDNS_FallbackIP(t *testing.T) {
+func TestServeDNS_FallbackIP_UnknownName_NextPlugin(t *testing.T) {
+	// Fallback should NOT apply to names never resolved by this plugin.
 	source := &mockSource{data: map[string]RecordSet{}}
 	handler := newTestHandler(source, net.ParseIP("10.0.0.1").To4())
 
@@ -220,22 +221,243 @@ func TestServeDNS_FallbackIP(t *testing.T) {
 	req.SetQuestion("missing.local.", dns.TypeA)
 	rec := dnstest.NewRecorder(&test.ResponseWriter{})
 
-	code, err := handler.ServeDNS(context.TODO(), rec, req)
+	code, _ := handler.ServeDNS(context.TODO(), rec, req)
 
+	if code != dns.RcodeNameError {
+		t.Errorf("expected rcode %d (from next handler), got %d", dns.RcodeNameError, code)
+	}
+}
+
+func TestServeDNS_FallbackIP_KnownName(t *testing.T) {
+	// Fallback should apply to names that were previously resolved.
+	source := &mockSource{data: map[string]RecordSet{
+		"svc.local.": {Type: dns.TypeA, Records: []string{"10.0.0.50"}, TTL: 5},
+	}}
+	handler := &DynResolve{
+		Next:       test.NextHandler(dns.RcodeNameError, nil),
+		source:     source,
+		cache:      NewCache(1 * time.Millisecond),
+		fallbackIP: net.ParseIP("10.0.0.1").To4(),
+		ttl:        5,
+	}
+
+	// First query: populates cache and marks name as known.
+	req := new(dns.Msg)
+	req.SetQuestion("svc.local.", dns.TypeA)
+	rec := dnstest.NewRecorder(&test.ResponseWriter{})
+	handler.ServeDNS(context.TODO(), rec, req)
+	assertARecord(t, rec.Msg, "10.0.0.50")
+
+	// Remove from source, wait for cache to go stale and evict.
+	source.data = map[string]RecordSet{}
+	time.Sleep(15 * time.Millisecond)
+	handler.cache.evict()
+
+	// Second query: should get fallback IP (name is known but evicted).
+	req2 := new(dns.Msg)
+	req2.SetQuestion("svc.local.", dns.TypeA)
+	rec2 := dnstest.NewRecorder(&test.ResponseWriter{})
+
+	code, err := handler.ServeDNS(context.TODO(), rec2, req2)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if code != dns.RcodeSuccess {
 		t.Errorf("expected rcode %d, got %d", dns.RcodeSuccess, code)
 	}
+	assertARecord(t, rec2.Msg, "10.0.0.1")
+}
 
-	a, ok := rec.Msg.Answer[0].(*dns.A)
+func assertARecord(t *testing.T, msg *dns.Msg, expectedIP string) {
+	t.Helper()
+	if msg == nil {
+		t.Fatal("expected response message")
+	}
+	if len(msg.Answer) == 0 {
+		t.Fatal("expected at least 1 answer")
+	}
+	a, ok := msg.Answer[0].(*dns.A)
 	if !ok {
-		t.Fatal("expected A record from fallback")
+		t.Fatal("expected A record")
 	}
-	if a.A.String() != "10.0.0.1" {
-		t.Errorf("expected fallback 10.0.0.1, got %s", a.A.String())
+	if a.A.String() != expectedIP {
+		t.Errorf("expected %s, got %s", expectedIP, a.A.String())
 	}
+}
+
+// TestServeDNS_FallbackScope_RegisteredVsUnregistered is the key scenario
+// that reproduces the original bug: with fallback configured, registered
+// names should get fallback when source is unavailable, but unregistered
+// names must always be delegated to the next plugin.
+//
+// This simulates: dynresolve manages "app.local." via API, but
+// "other.local." is managed by a different plugin (e.g. file) in the
+// same zone. Without the fix, both would incorrectly get fallback IP.
+func TestServeDNS_FallbackScope_RegisteredVsUnregistered(t *testing.T) {
+	source := &mockSource{data: map[string]RecordSet{
+		"app.local.": {Type: dns.TypeA, Records: []string{"10.0.0.50"}, TTL: 5},
+	}}
+	// Next handler simulates the file plugin returning a real record.
+	nextHandler := test.NextHandler(dns.RcodeSuccess, nil)
+	handler := &DynResolve{
+		Next:       nextHandler,
+		source:     source,
+		cache:      NewCache(1 * time.Millisecond),
+		fallbackIP: net.ParseIP("10.0.0.1").To4(),
+		ttl:        5,
+	}
+
+	// Step 1: Query registered name → source hit.
+	req := new(dns.Msg)
+	req.SetQuestion("app.local.", dns.TypeA)
+	rec := dnstest.NewRecorder(&test.ResponseWriter{})
+	code, _ := handler.ServeDNS(context.TODO(), rec, req)
+	if code != dns.RcodeSuccess {
+		t.Fatalf("registered name: expected SUCCESS, got %d", code)
+	}
+	assertARecord(t, rec.Msg, "10.0.0.50")
+
+	// Step 2: Query unregistered name → must go to next plugin, NOT fallback.
+	req2 := new(dns.Msg)
+	req2.SetQuestion("other.local.", dns.TypeA)
+	rec2 := dnstest.NewRecorder(&test.ResponseWriter{})
+	code2, _ := handler.ServeDNS(context.TODO(), rec2, req2)
+	if code2 != dns.RcodeSuccess {
+		t.Fatalf("unregistered name: expected delegation to next plugin (SUCCESS), got %d", code2)
+	}
+	// Verify the response came from the next handler, not from fallback.
+	// The next handler returns a response with no answers (RcodeSuccess but empty).
+	if rec2.Msg != nil && len(rec2.Msg.Answer) > 0 {
+		a, ok := rec2.Msg.Answer[0].(*dns.A)
+		if ok && a.A.String() == "10.0.0.1" {
+			t.Error("unregistered name got fallback IP instead of being delegated to next plugin")
+		}
+	}
+
+	// Step 3: Remove registered name from source, evict cache.
+	source.data = map[string]RecordSet{}
+	time.Sleep(15 * time.Millisecond)
+	handler.cache.evict()
+
+	// Step 4: Query the previously-registered name → should get fallback.
+	req3 := new(dns.Msg)
+	req3.SetQuestion("app.local.", dns.TypeA)
+	rec3 := dnstest.NewRecorder(&test.ResponseWriter{})
+	code3, _ := handler.ServeDNS(context.TODO(), rec3, req3)
+	if code3 != dns.RcodeSuccess {
+		t.Fatalf("known name after eviction: expected SUCCESS (fallback), got %d", code3)
+	}
+	assertARecord(t, rec3.Msg, "10.0.0.1")
+
+	// Step 5: The unregistered name should STILL go to next plugin.
+	req4 := new(dns.Msg)
+	req4.SetQuestion("other.local.", dns.TypeA)
+	rec4 := dnstest.NewRecorder(&test.ResponseWriter{})
+	code4, _ := handler.ServeDNS(context.TODO(), rec4, req4)
+	if code4 != dns.RcodeSuccess {
+		t.Fatalf("unregistered name (after eviction): expected delegation to next plugin, got %d", code4)
+	}
+	if rec4.Msg != nil && len(rec4.Msg.Answer) > 0 {
+		a, ok := rec4.Msg.Answer[0].(*dns.A)
+		if ok && a.A.String() == "10.0.0.1" {
+			t.Error("unregistered name still got fallback IP after cache eviction")
+		}
+	}
+}
+
+// TestServeDNS_FallbackPriority verifies the full fallback chain:
+// fresh cache > source > stale cache > fallback IP (known only) > next plugin.
+func TestServeDNS_FallbackPriority(t *testing.T) {
+	source := &mockSource{data: map[string]RecordSet{
+		"svc.local.": {Type: dns.TypeA, Records: []string{"10.0.0.10"}, TTL: 5},
+	}}
+	handler := &DynResolve{
+		Next:       test.NextHandler(dns.RcodeNameError, nil),
+		source:     source,
+		cache:      NewCache(1 * time.Millisecond),
+		fallbackIP: net.ParseIP("10.0.0.99").To4(),
+		ttl:        5,
+	}
+
+	query := func(name string) (int, string) {
+		t.Helper()
+		req := new(dns.Msg)
+		req.SetQuestion(name, dns.TypeA)
+		rec := dnstest.NewRecorder(&test.ResponseWriter{})
+		code, _ := handler.ServeDNS(context.TODO(), rec, req)
+		if rec.Msg != nil && len(rec.Msg.Answer) > 0 {
+			if a, ok := rec.Msg.Answer[0].(*dns.A); ok {
+				return code, a.A.String()
+			}
+		}
+		return code, ""
+	}
+
+	// 1. Source hit → source IP.
+	code, ip := query("svc.local.")
+	if code != dns.RcodeSuccess || ip != "10.0.0.10" {
+		t.Errorf("step 1 (source hit): expected SUCCESS/10.0.0.10, got %d/%s", code, ip)
+	}
+
+	// 2. Remove from source, cache is still fresh → cached IP.
+	source.data = map[string]RecordSet{}
+	code, ip = query("svc.local.")
+	if code != dns.RcodeSuccess || ip != "10.0.0.10" {
+		t.Errorf("step 2 (fresh cache): expected SUCCESS/10.0.0.10, got %d/%s", code, ip)
+	}
+
+	// 3. Wait for cache to go stale → stale cache IP.
+	time.Sleep(5 * time.Millisecond)
+	code, ip = query("svc.local.")
+	if code != dns.RcodeSuccess || ip != "10.0.0.10" {
+		t.Errorf("step 3 (stale cache): expected SUCCESS/10.0.0.10, got %d/%s", code, ip)
+	}
+
+	// 4. Evict cache → fallback IP (name is known).
+	time.Sleep(15 * time.Millisecond)
+	handler.cache.evict()
+	code, ip = query("svc.local.")
+	if code != dns.RcodeSuccess || ip != "10.0.0.99" {
+		t.Errorf("step 4 (fallback): expected SUCCESS/10.0.0.99, got %d/%s", code, ip)
+	}
+
+	// 5. Unknown name → next plugin (NXDOMAIN).
+	code, ip = query("unknown.local.")
+	if code != dns.RcodeNameError {
+		t.Errorf("step 5 (unknown): expected NXDOMAIN, got %d/%s", code, ip)
+	}
+}
+
+// TestServeDNS_StaleCachePreferredOverFallback verifies that when both
+// stale cache and fallback IP are available, stale cache wins.
+func TestServeDNS_StaleCachePreferredOverFallback(t *testing.T) {
+	source := &mockSource{data: map[string]RecordSet{
+		"svc.local.": {Type: dns.TypeA, Records: []string{"10.0.0.10"}, TTL: 5},
+	}}
+	handler := &DynResolve{
+		Next:       test.NextHandler(dns.RcodeNameError, nil),
+		source:     source,
+		cache:      NewCache(1 * time.Millisecond),
+		fallbackIP: net.ParseIP("10.0.0.99").To4(),
+		ttl:        5,
+	}
+
+	// Populate cache.
+	req := new(dns.Msg)
+	req.SetQuestion("svc.local.", dns.TypeA)
+	rec := dnstest.NewRecorder(&test.ResponseWriter{})
+	handler.ServeDNS(context.TODO(), rec, req)
+
+	// Remove from source, wait for stale.
+	source.data = map[string]RecordSet{}
+	time.Sleep(5 * time.Millisecond)
+
+	// Should return stale cache (10.0.0.10), not fallback (10.0.0.99).
+	req2 := new(dns.Msg)
+	req2.SetQuestion("svc.local.", dns.TypeA)
+	rec2 := dnstest.NewRecorder(&test.ResponseWriter{})
+	handler.ServeDNS(context.TODO(), rec2, req2)
+	assertARecord(t, rec2.Msg, "10.0.0.10")
 }
 
 func TestServeDNS_NoFallback_NextPlugin(t *testing.T) {
@@ -335,7 +557,9 @@ func TestServeDNS_ResponsePreservesQuestion(t *testing.T) {
 	}
 }
 
-func TestServeDNS_EmptySource_Fallback(t *testing.T) {
+func TestServeDNS_EmptySource_Fallback_NextPlugin(t *testing.T) {
+	// With empty source, unregistered names should pass to next plugin
+	// even when fallback is configured.
 	source := &mockSource{data: map[string]RecordSet{}}
 	handler := newTestHandler(source, net.ParseIP("10.0.0.99").To4())
 
@@ -343,21 +567,10 @@ func TestServeDNS_EmptySource_Fallback(t *testing.T) {
 	req.SetQuestion("anything.local.", dns.TypeA)
 	rec := dnstest.NewRecorder(&test.ResponseWriter{})
 
-	code, err := handler.ServeDNS(context.TODO(), rec, req)
+	code, _ := handler.ServeDNS(context.TODO(), rec, req)
 
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if code != dns.RcodeSuccess {
-		t.Errorf("expected rcode %d, got %d", dns.RcodeSuccess, code)
-	}
-
-	a, ok := rec.Msg.Answer[0].(*dns.A)
-	if !ok {
-		t.Fatal("expected A record from fallback")
-	}
-	if a.A.String() != "10.0.0.99" {
-		t.Errorf("expected 10.0.0.99, got %s", a.A.String())
+	if code != dns.RcodeNameError {
+		t.Errorf("expected rcode %d (from next handler), got %d", dns.RcodeNameError, code)
 	}
 }
 

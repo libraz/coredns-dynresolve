@@ -3,6 +3,7 @@
 package dynresolve
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 
@@ -134,7 +135,10 @@ func TestStateStore_ReplaceAll_DeepCopy(t *testing.T) {
 
 func TestStateStore_AddRecords_NewService(t *testing.T) {
 	s := NewStateStore()
-	rs := s.AddRecords("svc.local.", []string{"10.0.0.1"}, 5)
+	rs, err := s.AddRecords("svc.local.", []string{"10.0.0.1"}, 5)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if len(rs.Records) != 1 || rs.Records[0] != "10.0.0.1" {
 		t.Errorf("expected [10.0.0.1], got %v", rs.Records)
 	}
@@ -146,7 +150,10 @@ func TestStateStore_AddRecords_NewService(t *testing.T) {
 func TestStateStore_AddRecords_Append(t *testing.T) {
 	s := NewStateStore()
 	s.Put("svc.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5})
-	rs := s.AddRecords("svc.local.", []string{"10.0.0.2"}, 0)
+	rs, err := s.AddRecords("svc.local.", []string{"10.0.0.2"}, 0)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if len(rs.Records) != 2 {
 		t.Fatalf("expected 2 records, got %d", len(rs.Records))
 	}
@@ -155,9 +162,37 @@ func TestStateStore_AddRecords_Append(t *testing.T) {
 func TestStateStore_AddRecords_NoDuplicate(t *testing.T) {
 	s := NewStateStore()
 	s.Put("svc.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5})
-	rs := s.AddRecords("svc.local.", []string{"10.0.0.1", "10.0.0.2"}, 0)
+	rs, err := s.AddRecords("svc.local.", []string{"10.0.0.1", "10.0.0.2"}, 0)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if len(rs.Records) != 2 {
 		t.Errorf("expected 2 records (no dup), got %d: %v", len(rs.Records), rs.Records)
+	}
+}
+
+func TestStateStore_AddRecords_ExceedsLimit(t *testing.T) {
+	s := NewStateStore()
+	// Fill to the limit.
+	records := make([]string, maxRecordsPerService)
+	for i := range records {
+		records[i] = fmt.Sprintf("10.0.%d.%d", i/256, i%256)
+	}
+	s.Put("svc.local.", RecordSet{Type: dns.TypeA, Records: records, TTL: 5})
+
+	// Adding one more should fail.
+	_, err := s.AddRecords("svc.local.", []string{"10.1.0.1"}, 0)
+	if err == nil {
+		t.Fatal("expected error when exceeding record limit")
+	}
+
+	// Verify original records are unchanged.
+	rs, ok := s.Get("svc.local.")
+	if !ok {
+		t.Fatal("expected service to still exist")
+	}
+	if len(rs.Records) != maxRecordsPerService {
+		t.Errorf("expected %d records unchanged, got %d", maxRecordsPerService, len(rs.Records))
 	}
 }
 

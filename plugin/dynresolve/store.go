@@ -3,6 +3,7 @@
 package dynresolve
 
 import (
+	"fmt"
 	"sync"
 )
 
@@ -65,8 +66,8 @@ func (s *StateStore) Delete(name string) bool {
 
 // AddRecords appends records to an existing service.
 // If the service does not exist, it is created.
-// Returns the updated RecordSet.
-func (s *StateStore) AddRecords(name string, records []string, ttl uint32) RecordSet {
+// Returns the updated RecordSet and an error if the record limit would be exceeded.
+func (s *StateStore) AddRecords(name string, records []string, ttl uint32) (RecordSet, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rs, ok := s.services[name]
@@ -80,14 +81,20 @@ func (s *StateStore) AddRecords(name string, records []string, ttl uint32) Recor
 	for _, r := range rs.Records {
 		existing[r] = true
 	}
+	var newRecords []string
 	for _, r := range records {
 		if !existing[r] {
-			rs.Records = append(rs.Records, r)
+			newRecords = append(newRecords, r)
 			existing[r] = true
 		}
 	}
+	if len(rs.Records)+len(newRecords) > maxRecordsPerService {
+		return rs, fmt.Errorf("would exceed maximum %d records per service (current: %d, adding: %d)",
+			maxRecordsPerService, len(rs.Records), len(newRecords))
+	}
+	rs.Records = append(rs.Records, newRecords...)
 	s.services[name] = rs
-	return rs
+	return rs, nil
 }
 
 // RemoveRecords removes specific records from a service.

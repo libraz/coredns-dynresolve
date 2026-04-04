@@ -496,28 +496,11 @@ func (s *APIServer) handleAddRecords(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("name %q is outside the configured zone", name))
 		return
 	}
-	// Check record count limit before adding.
-	if existing, ok := s.store.Get(fqdn); ok {
-		seen := make(map[string]bool, len(existing.Records))
-		for _, r := range existing.Records {
-			seen[r] = true
-		}
-		adding := 0
-		for _, v := range validated {
-			if !seen[v] {
-				adding++
-			}
-		}
-		if len(existing.Records)+adding > maxRecordsPerService {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("would exceed maximum %d records per service (current: %d, adding: %d)", maxRecordsPerService, len(existing.Records), adding))
-			return
-		}
-	} else if len(validated) > maxRecordsPerService {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("too many records: %d exceeds maximum %d", len(validated), maxRecordsPerService))
+	rs, addErr := s.store.AddRecords(fqdn, validated, req.TTL)
+	if addErr != nil {
+		writeJSONError(w, http.StatusBadRequest, addErr.Error())
 		return
 	}
-
-	rs := s.store.AddRecords(fqdn, validated, req.TTL)
 
 	log.Infof("API POST %s/records added=%v from %s", fqdn, validated, r.RemoteAddr)
 	s.persistState()

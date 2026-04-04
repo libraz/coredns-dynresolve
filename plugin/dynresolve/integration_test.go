@@ -169,13 +169,38 @@ func TestIntegration_MultipleARecords(t *testing.T) {
 	assertAnswerCount(t, r, 3)
 }
 
-func TestIntegration_FallbackIP(t *testing.T) {
+func TestIntegration_FallbackIP_UnknownName(t *testing.T) {
+	// Unknown names should NOT get fallback; they should go to next plugin.
 	env := setupEnv(t)
 	defer env.teardown()
 
 	r := env.query("unknown.service.local", dns.TypeA)
+	assertRcode(t, r, dns.RcodeServerFailure)
+}
+
+func TestIntegration_FallbackIP_KnownName(t *testing.T) {
+	// Fallback should apply to names that were previously registered and resolved.
+	env := setupEnv(t)
+	defer env.teardown()
+
+	// Register and query to make the name known.
+	env.seed("fallback-test.service.local", "10.0.0.42")
+	r := env.query("fallback-test.service.local", dns.TypeA)
 	assertRcode(t, r, dns.RcodeSuccess)
-	assertARecord(t, r, 0, "10.0.0.1")
+	assertARecord(t, r, 0, "10.0.0.42")
+
+	// Delete the service and wait for cache to expire.
+	env.apiDo("DELETE", "/v1/services/fallback-test.service.local", "")
+	time.Sleep(200 * time.Millisecond)
+
+	// Should get fallback IP since the name is known.
+	r = env.query("fallback-test.service.local", dns.TypeA)
+	assertRcode(t, r, dns.RcodeSuccess)
+	a := r.Answer[0].(*dns.A)
+	ip := a.A.String()
+	if ip != "10.0.0.42" && ip != "10.0.0.1" {
+		t.Errorf("expected stale cache or fallback IP, got %s", ip)
+	}
 }
 
 func TestIntegration_NonAQuery(t *testing.T) {

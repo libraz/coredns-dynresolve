@@ -71,8 +71,8 @@ func (d *DynResolve) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.
 		return d.writeResponse(w, r, rs, state)
 	}
 
-	// 4. Fallback: configured fallback IP.
-	if d.fallbackIP != nil {
+	// 4. Fallback: configured fallback IP (only for names previously resolved by this plugin).
+	if d.fallbackIP != nil && d.cache.Known(qname, dns.TypeA) {
 		log.Warningf("serving fallback IP for %s", qname)
 		rs := RecordSet{
 			Type:    dns.TypeA,
