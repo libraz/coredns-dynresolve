@@ -6,7 +6,7 @@ export PATH := /usr/local/go/bin:$(PATH)
 	dh $@
 
 override_dh_auto_build:
-	make build COREDNS_VERSION=v1.12.1
+	make build COREDNS_VERSION=v1.14.7
 
 override_dh_auto_install:
 	install -D -m 0755 coredns debian/coredns-dynresolve/usr/bin/coredns

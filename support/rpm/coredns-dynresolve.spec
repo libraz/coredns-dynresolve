@@ -23,7 +23,7 @@ without etcd/consul.
 
 %build
 export PATH="/usr/local/go/bin:$PATH"
-make build COREDNS_VERSION=v1.12.1
+make build COREDNS_VERSION=v1.14.7
 
 %install
 rm -rf %{buildroot}
