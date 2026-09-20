@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 320" width="960" height="320" role="img" aria-labelledby="ttl dsc">
+  <title id="ttl">The order a query is resolved in</title>
+  <desc id="dsc">Five steps left to right: the fresh cache, the StateStore, a stale cache entry, the configured fallback IP, and finally the next plugin. The first four are answered by dynresolve itself; only a name it has never registered reaches the fifth and is delegated.</desc>
+  <style>
+    .bg    { fill:#f7f5f1 }
+    .grp   { fill:#edeae4 }
+    .chip  { fill:#ffffff; stroke:#d7d4cd }
+    .card  { fill:#ffffff; stroke:#8a6a1f }
+    .alt   { fill:#ffffff; stroke:#3f6b8a }
+    .rule  { fill:none; stroke:#b8b4ac; stroke-width:1 }
+    .ln    { fill:none; stroke:#8a6a1f; stroke-width:1.4 }
+    .ln2   { fill:none; stroke:#3f6b8a; stroke-width:1.4 }
+    .ah    { fill:#8a6a1f }
+    .ah2   { fill:#3f6b8a }
+    text   { font-family:Inter,"Helvetica Neue","Hiragino Sans","Noto Sans JP",Arial,sans-serif; fill:#1f2328 }
+    .h     { font-size:12.5px }
+    .lbl   { font-size:11px; fill:#6e7781; letter-spacing:.06em }
+    .s     { font-size:10.5px; fill:#6e7781 }
+    .mono  { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:10.5px; fill:#8a6a1f }
+    @media (prefers-color-scheme: dark) {
+      .bg{fill:#0d1117} .grp{fill:#12171d}
+      .chip{fill:#161b22;stroke:#30363d} .card{fill:#161b22;stroke:#d9b45c} .alt{fill:#161b22;stroke:#7fb3d5}
+      .rule{stroke:#484f58}
+      .ln{stroke:#d9b45c} .ln2{stroke:#7fb3d5} .ah{fill:#d9b45c} .ah2{fill:#7fb3d5}
+      .mono{fill:#d9b45c}
+      text{fill:#e6edf3} .lbl{fill:#8b949e} .s{fill:#8b949e}
+    }
+  </style>
+
+  <defs>
+    <marker id="a" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+      <path class="ah" d="M0,0 L9,4.5 L0,9 z"/>
+    </marker>
+    <marker id="b" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+      <path class="ah2" d="M0,0 L9,4.5 L0,9 z"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="960" height="320" rx="12"/>
+
+  <text class="lbl" x="480" y="50" text-anchor="middle">tried in order; a step runs only when the one before it came up empty</text>
+
+  <rect class="card" x="24" y="74" width="148" height="84" rx="6"/>
+  <text class="lbl" x="37" y="95">1</text>
+  <text class="h" x="98" y="116" text-anchor="middle">fresh cache</text>
+  <text class="s" x="98" y="135" text-anchor="middle">within the cache TTL</text>
+  <rect class="card" x="215" y="74" width="148" height="84" rx="6"/>
+  <text class="lbl" x="228" y="95">2</text>
+  <text class="h" x="289" y="116" text-anchor="middle">StateStore</text>
+  <text class="s" x="289" y="135" text-anchor="middle">current records</text>
+  <rect class="card" x="406" y="74" width="148" height="84" rx="6"/>
+  <text class="lbl" x="419" y="95">3</text>
+  <text class="h" x="480" y="116" text-anchor="middle">stale cache</text>
+  <text class="s" x="480" y="135" text-anchor="middle">past its TTL</text>
+  <rect class="card" x="597" y="74" width="148" height="84" rx="6"/>
+  <text class="lbl" x="610" y="95">4</text>
+  <text class="h" x="671" y="116" text-anchor="middle">fallback IP</text>
+  <text class="s" x="671" y="135" text-anchor="middle">only if ever registered</text>
+  <rect class="alt" x="788" y="74" width="148" height="84" rx="6"/>
+  <text class="lbl" x="801" y="95">5</text>
+  <text class="h" x="862" y="116" text-anchor="middle">delegate</text>
+  <text class="s" x="862" y="135" text-anchor="middle">never registered here</text>
+
+  <path class="ln" d="M 172 116 H 215" marker-end="url(#a)"/>
+  <path class="ln" d="M 363 116 H 406" marker-end="url(#a)"/>
+  <path class="ln" d="M 554 116 H 597" marker-end="url(#a)"/>
+  <path class="ln" d="M 745 116 H 788" marker-end="url(#a)"/>
+
+  <rect class="grp" x="24" y="206" width="721" height="54" rx="8"/>
+  <text class="h" x="384" y="230" text-anchor="middle">answered by dynresolve</text>
+  <text class="s" x="384" y="248" text-anchor="middle">the first step holding data wins</text>
+  <rect class="chip" x="788" y="206" width="148" height="54" rx="6"/>
+  <text class="h" x="862" y="236" text-anchor="middle">next plugin</text>
+  <text class="s" x="862" y="255" text-anchor="middle">the rest of the Corefile</text>
+  <path class="ln2" d="M 98 158 V 206" marker-end="url(#b)"/>
+  <path class="ln2" d="M 289 158 V 206" marker-end="url(#b)"/>
+  <path class="ln2" d="M 480 158 V 206" marker-end="url(#b)"/>
+  <path class="ln2" d="M 671 158 V 206" marker-end="url(#b)"/>
+  <path class="ln2" d="M 862 158 V 206" marker-end="url(#b)"/>
+
+  <text class="s" x="480" y="300" text-anchor="middle">Only a name this plugin has ever registered can reach the fallback IP; anything it has never held falls through to the next plugin.</text>
+</svg>

@@ -3,8 +3,8 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/libraz/coredns-dynresolve/ci.yml?branch=main&label=CI)](https://github.com/libraz/coredns-dynresolve/actions)
 [![Version](https://img.shields.io/github/v/release/libraz/coredns-dynresolve?label=version)](https://github.com/libraz/coredns-dynresolve/releases)
 [![codecov](https://codecov.io/gh/libraz/coredns-dynresolve/branch/main/graph/badge.svg)](https://codecov.io/gh/libraz/coredns-dynresolve)
-[![License](https://img.shields.io/github/license/libraz/coredns-dynresolve)](https://github.com/libraz/coredns-dynresolve/blob/main/LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go)](https://go.dev/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/libraz/coredns-dynresolve/blob/main/LICENSE)
+[![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go)](https://go.dev/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)](https://github.com/libraz/coredns-dynresolve)
 
 A [CoreDNS](https://coredns.io/) plugin for dynamic DNS resolution driven by a REST API.
@@ -28,28 +28,11 @@ Design constraints:
 - ServeDNS reads from in-memory state only (non-blocking)
 - DNS continues to respond when the API is unreachable (fail-safe)
 - Plugin bugs do not crash CoreDNS (panic-safe)
-- A records only; other query types are delegated to the next plugin
+- A records only. `ANY` queries are served from the A record set; any other query type returns NODATA for names this plugin owns, and is delegated to the next plugin otherwise
 
 ## Architecture
 
-```mermaid
-graph LR
-    subgraph External
-        C[External Controller]
-        C -->|HTTP PUT| API
-    end
-
-    subgraph "CoreDNS + dynresolve"
-        API[APIServer<br>auth + rate limit + TLS] -->|write| SS[(StateStore)]
-        SS --> SD[ServeDNS]
-        CA[(Cache)] <--> SD
-        FB[Fallback IP] --> SD
-        NP[Next Plugin] --> SD
-    end
-
-    CL[DNS Clients] -->|query| SD
-    SD -->|response| CL
-```
+![A left-to-right pipeline: an external controller pushes service state over HTTP to the APIServer, which writes it to the StateStore; ServeDNS reads that store through an in-memory cache and answers DNS clients.](docs/images/architecture.svg)
 
 StateStore is the shared in-memory state. The APIServer writes to it; ServeDNS reads from it via the Cache.
 
@@ -57,24 +40,7 @@ StateStore is the shared in-memory state. The APIServer writes to it; ServeDNS r
 
 Each query is resolved in the following order:
 
-```mermaid
-flowchart TD
-    Q[DNS Query] --> CC{Cache fresh?}
-    CC -->|Yes| R1[Respond from cache]
-    CC -->|No| SL{StateStore<br>has data?}
-    SL -->|Yes| UC[Update cache] --> R2[Respond from source]
-    SL -->|No| SC{Stale cache?}
-    SC -->|Yes| R3[Respond stale]
-    SC -->|No| FI{Fallback IP?}
-    FI -->|Yes| R4[Respond fallback]
-    FI -->|No| NX[Next Plugin]
-
-    style R1 fill:#2d6,stroke:#1a4,color:#fff
-    style R2 fill:#2d6,stroke:#1a4,color:#fff
-    style R3 fill:#da2,stroke:#a80,color:#fff
-    style R4 fill:#da2,stroke:#a80,color:#fff
-    style NX fill:#68f,stroke:#46c,color:#fff
-```
+![Five steps tried in order — fresh cache, StateStore, stale cache, fallback IP, then delegation — where the first four are answered by dynresolve and only a name it never registered reaches the next plugin.](docs/images/fallback-chain.svg)
 
 ## Quick Start
 
@@ -153,7 +119,7 @@ dig @127.0.0.1 valkey.service.local A +short
 | `api allow <cidrs...>` | allow all | Allowed client CIDRs (e.g., `127.0.0.0/8 10.0.0.0/8`) |
 | `api rate-limit <n>` | `10` | Maximum write requests per second |
 | `api tls <cert> <key>` | — | TLS certificate and key paths. Enables HTTPS (TLS 1.2+) |
-| `api persist <path>` | — | File path for state persistence. On each write, state is saved to disk (atomic write). On startup, state is restored from this file if it exists. Disabled by default (in-memory only) |
+| `api persist <path>` | — | File path for state persistence. On each write, state is saved to disk (atomic write). On startup, state is restored from this file if it exists; if an existing file cannot be read or parsed, the plugin starts empty and stops writing to that file until a full `PUT /v1/state` arrives, so its contents are not overwritten. Disabled by default (in-memory only) |
 
 ### API Endpoints
 
@@ -250,7 +216,7 @@ Used by `POST /v1/services/{name}/records` (add) and `DELETE /v1/services/{name}
 | Fail-safe | Serves stale data or fallback IP on source failure. DNS never stops responding |
 | Non-blocking | ServeDNS reads from in-memory StateStore only. HTTP I/O runs in a separate goroutine |
 | Panic-safe | ServeDNS includes `recover()`. Plugin bugs do not crash CoreDNS |
-| A records only | Other query types are delegated to the next plugin |
+| A records only | `ANY` is served from the A record set. For a name this plugin owns, any other query type answers NOERROR with an empty answer (NODATA). Names it does not own are delegated to the next plugin |
 | Separation of concerns | Health check and failover logic belong to the external controller |
 
 ## Security
@@ -281,6 +247,8 @@ infra.local {
 | Zone enforcement | Service names are automatically scoped to the CoreDNS server block zone. Short names are expanded with the zone suffix |
 | Name validation | Service names must be valid DNS labels (`[a-z0-9-]`, 1-63 chars per label, max 253 chars total) |
 | Record limit | Maximum 64 A records per service. Excess records are rejected with 400 |
+| Service limit | Maximum 10000 services per bulk state replacement. Excess is rejected with 400 |
+| TTL range | `0`-`2147483647` (RFC 2181 31-bit ceiling). Out-of-range values are rejected with 400 |
 | Body size | 1 MB (single service) / 10 MB (bulk state) |
 | Audit logging | All write operations (PUT/POST/DELETE) are logged with source IP, service name, and record values |
 
@@ -298,10 +266,11 @@ The environment variable form is recommended for production to avoid storing sec
 - **Single static token.** Token rotation requires Corefile edit + CoreDNS restart. Per-client tokens are not supported. For multi-client access control, use a reverse proxy.
 - **No replay protection.** Captured requests can be replayed. TLS mitigates network-level capture. For stronger guarantees, use mTLS via a reverse proxy.
 - **`PUT /v1/state` is a full replacement.** Replaces all services within the zone. Zone validation applies to each entry. For granular changes, use `PUT /v1/services/{name}`, `POST /v1/services/{name}/records`, or `DELETE /v1/services/{name}/records`.
+- **Fallback eligibility is permanent for the process.** Once a name has been registered, it keeps resolving to `fallback` after deletion — that is what makes the fallback useful when the controller is gone. There is no way to retire a name from eligibility short of restarting CoreDNS. The registry of eligible names is bounded; past that bound it is rebuilt from the live services, so currently registered names always keep their eligibility.
 
 ## Building
 
-Default base: **CoreDNS v1.12.1**. Override with `make build COREDNS_VERSION=v1.x.x`.
+Default base: **CoreDNS v1.14.7**. Override with `make build COREDNS_VERSION=v1.x.x`.
 
 ```bash
 git clone https://github.com/libraz/coredns-dynresolve.git
@@ -342,7 +311,7 @@ Covers: config parsing, validation, cache, fallback chain, panic recovery, API h
 
 ### Integration Tests
 
-39 tests. Starts a real CoreDNS process and verifies the full stack via `dns.Exchange` and HTTP.
+Starts a real CoreDNS process and verifies the full stack via `dns.Exchange` and HTTP.
 
 ```bash
 make build
@@ -359,7 +328,7 @@ make integration-test
 | Concurrency | Parallel queries, concurrent API writes + DNS reads |
 | Scale | 50 records per service, 200 services bulk |
 | Persistence | PUT creates file, restore on restart, delete updates file |
-| Edge cases | Case sensitivity, unsupported query types, cross-contamination, default TTL |
+| Edge cases | Case sensitivity, ANY served from A records, NODATA for non-A/non-ANY types on owned names, cross-contamination, default TTL |
 
 Integration tests use the `integration` build tag and are excluded from CI.
 

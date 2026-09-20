@@ -3,8 +3,8 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/libraz/coredns-dynresolve/ci.yml?branch=main&label=CI)](https://github.com/libraz/coredns-dynresolve/actions)
 [![Version](https://img.shields.io/github/v/release/libraz/coredns-dynresolve?label=version)](https://github.com/libraz/coredns-dynresolve/releases)
 [![codecov](https://codecov.io/gh/libraz/coredns-dynresolve/branch/main/graph/badge.svg)](https://codecov.io/gh/libraz/coredns-dynresolve)
-[![License](https://img.shields.io/github/license/libraz/coredns-dynresolve)](https://github.com/libraz/coredns-dynresolve/blob/main/LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go)](https://go.dev/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/libraz/coredns-dynresolve/blob/main/LICENSE)
+[![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go)](https://go.dev/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)](https://github.com/libraz/coredns-dynresolve)
 
 REST API 経由で動的DNS解決を行う [CoreDNS](https://coredns.io/) プラグイン。
@@ -28,28 +28,11 @@ Kubernetes未導入のオンプレミス環境において、etcd/Consulなし�
 - ServeDNS はインメモリ状態のみ参照（non-blocking）
 - APIが到達不能でもDNSは応答を継続（fail-safe）
 - プラグインのバグでCoreDNSをクラッシュさせない（panic-safe）
-- Aレコード限定。他のクエリタイプはNextPluginに委譲
+- Aレコード限定。`ANY` クエリはAレコードセットから応答する。それ以外のクエリタイプは、本プラグインが保持する名前にはNODATAを返し、保持していない名前はNextPluginに委譲
 
 ## アーキテクチャ
 
-```mermaid
-graph LR
-    subgraph 外部
-        C[外部コントローラ]
-        C -->|HTTP PUT| API
-    end
-
-    subgraph "CoreDNS + dynresolve"
-        API[APIServer<br>認証 + レートリミット + TLS] -->|書き込み| SS[(StateStore)]
-        SS --> SD[ServeDNS]
-        CA[(Cache)] <--> SD
-        FB[Fallback IP] --> SD
-        NP[Next Plugin] --> SD
-    end
-
-    CL[DNSクライアント] -->|クエリ| SD
-    SD -->|応答| CL
-```
+![左から右へのパイプライン。外部コントローラが HTTP でサービス状態を APIServer に送り、APIServer が StateStore へ書き込む。ServeDNS がインメモリキャッシュ越しにそのストアを読み、DNS クライアントへ応答する。](docs/images/architecture-ja.svg)
 
 StateStore は共有インメモリ状態。APIServer が書き込み、ServeDNS が Cache 経由で読み取る。
 
@@ -57,24 +40,7 @@ StateStore は共有インメモリ状態。APIServer が書き込み、ServeDNS
 
 クエリごとに以下の順序でレスポンスを決定する：
 
-```mermaid
-flowchart TD
-    Q[DNSクエリ] --> CC{キャッシュ<br>fresh?}
-    CC -->|Yes| R1[キャッシュから応答]
-    CC -->|No| SL{StateStoreに<br>データあり?}
-    SL -->|Yes| UC[キャッシュ更新] --> R2[ソースから応答]
-    SL -->|No| SC{stale<br>キャッシュ?}
-    SC -->|Yes| R3[staleデータで応答]
-    SC -->|No| FI{Fallback IP<br>設定あり?}
-    FI -->|Yes| R4[fallbackで応答]
-    FI -->|No| NX[Next Plugin]
-
-    style R1 fill:#2d6,stroke:#1a4,color:#fff
-    style R2 fill:#2d6,stroke:#1a4,color:#fff
-    style R3 fill:#da2,stroke:#a80,color:#fff
-    style R4 fill:#da2,stroke:#a80,color:#fff
-    style NX fill:#68f,stroke:#46c,color:#fff
-```
+![順に試行される5段階。有効なキャッシュ、StateStore、期限切れキャッシュ、フォールバックIP、委譲。最初の4段階は dynresolve が応答し、一度も登録されていない名前だけが次のプラグインへ渡る。](docs/images/fallback-chain-ja.svg)
 
 ## クイックスタート
 
@@ -153,7 +119,7 @@ dig @127.0.0.1 valkey.service.local A +short
 | `api allow <cidrs...>` | 全許可 | 許可クライアントCIDR（例: `127.0.0.0/8 10.0.0.0/8`） |
 | `api rate-limit <n>` | `10` | 書き込みリクエスト/秒の上限 |
 | `api tls <cert> <key>` | — | TLS証明書と鍵のパス。HTTPS有効化（TLS 1.2+） |
-| `api persist <path>` | — | 状態永続化ファイルパス。書き込み操作ごとにディスクに保存（atomic write）。起動時にファイルが存在すれば復元する。デフォルト無効（インメモリのみ） |
+| `api persist <path>` | — | 状態永続化ファイルパス。書き込み操作ごとにディスクに保存（atomic write）。起動時にファイルが存在すれば復元する。既存ファイルの読み取り・パースに失敗した場合は空の状態で起動し、全量 `PUT /v1/state` を受けるまでそのファイルへ書き込まないため、内容は上書きされない。デフォルト無効（インメモリのみ） |
 
 ### API エンドポイント
 
@@ -248,7 +214,7 @@ dig @127.0.0.1 valkey.service.local A +short
 | Fail-safe | ソース障害時はstaleデータまたはfallback IPで応答継続。DNSは停止しない |
 | Non-blocking | ServeDNS はインメモリ StateStore のみ参照。HTTP I/Oは別goroutineで実行 |
 | Panic-safe | ServeDNS に `recover()` を含む。プラグインのバグでCoreDNSがクラッシュしない |
-| Aレコード限定 | 他のクエリタイプはNextPluginに委譲 |
+| Aレコード限定 | `ANY` はAレコードセットから応答する。本プラグインが保持する名前は、それ以外のクエリタイプに対しNOERROR＋空回答（NODATA）を返す。保持していない名前はNextPluginに委譲 |
 | 責務分離 | ヘルスチェック・フェイルオーバー判断は外部コントローラの責務 |
 
 ## セキュリティ
@@ -279,6 +245,8 @@ infra.local {
 | ゾーン制限 | サービス名はCoreDNSのserver blockゾーンに自動的にスコープされる。短縮名にゾーンサフィックスを自動付加 |
 | 名前検証 | サービス名はDNSラベル規則に準拠（`[a-z0-9-]`、ラベル1-63文字、FQDN最大253文字） |
 | レコード上限 | 1サービスあたり最大64件のAレコード。超過は 400 で拒否 |
+| サービス数上限 | 一括更新1回あたり最大10000サービス。超過は 400 で拒否 |
+| TTL範囲 | `0`〜`2147483647`（RFC 2181 の31ビット上限）。範囲外は 400 で拒否 |
 | ボディサイズ | 単一サービス 1MB / 一括更新 10MB |
 | 監査ログ | 全書き込み操作（PUT/POST/DELETE）をソースIP・サービス名・レコード値付きでログ出力 |
 
@@ -296,10 +264,11 @@ infra.local {
 - **単一静的トークン。** ローテーションにはCorefile編集 + CoreDNS再起動が必要。クライアント別トークン未対応。複数クライアント制御にはリバースプロキシを使用。
 - **リプレイ保護なし。** キャプチャされたリクエストは再送可能。TLSでネットワークレベルの傍受を軽減。より強い保証にはリバースプロキシ経由のmTLSを使用。
 - **`PUT /v1/state` は全置換。** ゾーン内の全サービスを置換する。各エントリにゾーン検証を適用。個別変更には `PUT /v1/services/{name}`、`POST /v1/services/{name}/records`、`DELETE /v1/services/{name}/records` を使用。
+- **フォールバック対象はプロセス内で永続。** 一度登録された名前は削除後も `fallback` を返し続ける。コントローラ不在時にフォールバックが機能するのはこのためである。対象から外す手段はCoreDNSの再起動以外にない。対象名のレジストリには上限があり、超過時は稼働中サービスから再構築されるため、登録中の名前は常に対象として維持される。
 
 ## ビルド
 
-デフォルトベース: **CoreDNS v1.12.1**。`make build COREDNS_VERSION=v1.x.x` で変更可能。
+デフォルトベース: **CoreDNS v1.14.7**。`make build COREDNS_VERSION=v1.x.x` で変更可能。
 
 ```bash
 git clone https://github.com/libraz/coredns-dynresolve.git
@@ -340,7 +309,7 @@ make test
 
 ### 結合テスト
 
-39テスト。実際のCoreDNSプロセスを起動し `dns.Exchange` + HTTP で検証する。
+実際のCoreDNSプロセスを起動し `dns.Exchange` + HTTP で検証する。
 
 ```bash
 make build
@@ -357,7 +326,7 @@ make integration-test
 | 並行性 | 並列クエリ、API書き込み+DNS読み取りの同時実行 |
 | スケール | 1サービス50レコード、200サービス一括 |
 | 永続化 | PUT時ファイル作成、再起動時復元、削除時ファイル更新 |
-| エッジケース | 大文字小文字、非対応クエリタイプ、クロス汚染、デフォルトTTL |
+| エッジケース | 大文字小文字、ANYのAレコード応答、保持名への非A/非ANYクエリ（NODATA）、クロス汚染、デフォルトTTL |
 
 `integration` ビルドタグで分離。CIでは除外、ローカル検証専用。
 
