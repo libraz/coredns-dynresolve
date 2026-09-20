@@ -13,14 +13,14 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
-          go-version: "1.25"
+          go-version: "1.26"
       - name: Lint
-        uses: golangci/golangci-lint-action@v7
+        uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.11.4
+          version: v2.13.2
       - name: Test
         run: go test -race ./...
 
@@ -44,13 +44,13 @@ jobs:
             arch: aarch64
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build RPM
         run: |
           export COREDNS_DYNRESOLVE_VERSION="${GITHUB_REF_NAME#v}"
           support/rpm/test-rpm-build.sh --el-version ${{ matrix.el_version }}
       - name: Upload RPM
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rpm-el${{ matrix.el_version }}-${{ matrix.arch }}
           path: dist/rpm/*.rpm
@@ -79,13 +79,13 @@ jobs:
             arch: arm64
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build DEB
         run: |
           export COREDNS_DYNRESOLVE_VERSION="${GITHUB_REF_NAME#v}"
           support/deb/test-deb-build.sh --ubuntu-version ${{ matrix.ubuntu_version }}
       - name: Upload DEB
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: deb-${{ matrix.codename }}-${{ matrix.arch }}
           path: dist/deb/*.deb
@@ -95,9 +95,9 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build-rpm, build-deb]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -129,7 +129,7 @@ jobs:
             echo '| `*~noble_arm64.deb` | Ubuntu 24.04 (arm64) |'
           } > release-body.md
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/*.rpm
