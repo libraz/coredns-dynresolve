@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +25,8 @@ const (
 	maxBodySingle        = 1 << 20  // 1 MB for single service PUT
 	maxBodyBulk          = 10 << 20 // 10 MB for bulk state PUT
 	shutdownGrace        = 5 * time.Second
-	maxRecordsPerService = 64 // maximum A records per service
+	maxRecordsPerService = 64    // maximum A records per service
+	maxServices          = 10000 // maximum services in one bulk state replacement
 )
 
 // apiConfig holds the configuration for the REST API server.
@@ -51,7 +53,12 @@ type APIServer struct {
 	zone        string // FQDN with trailing dot
 	persistPath string
 	persistMu   sync.Mutex
-	ln          net.Listener
+	// loadFailed is set when an existing state file could not be read or
+	// parsed. While set, persistState refuses to write, so a file that may
+	// still hold good records is not overwritten from a store that started
+	// empty. A full state replacement clears it.
+	loadFailed bool
+	ln         net.Listener
 }
 
 // NewAPIServer creates a new API server with the given configuration.
@@ -133,6 +140,13 @@ func (s *APIServer) Stop() error {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
 	err := s.server.Shutdown(ctx)
+	if err != nil {
+		// Shutdown leaves the listener open when the grace period expires, which
+		// would make the next bind fail on a config reload. Close reaps it.
+		if closeErr := s.server.Close(); closeErr != nil {
+			log.Errorf("API server force close: %v", closeErr)
+		}
+	}
 	s.persistState()
 	return err
 }
@@ -146,6 +160,12 @@ func (s *APIServer) persistState() {
 
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
+
+	if s.loadFailed {
+		log.Warningf("persist: not writing %s, the existing file failed to load and may still hold good records; "+
+			"send a full PUT /v1/state to take over the file", s.persistPath)
+		return
+	}
 
 	services := s.store.GetAll()
 	payload := statePayload{
@@ -166,37 +186,74 @@ func (s *APIServer) persistState() {
 		return
 	}
 
-	tmp := s.persistPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	// A randomized name in the target directory, rather than a predictable
+	// "<path>.tmp", so the write cannot be redirected through a symlink planted
+	// by another local user and cannot collide with a concurrent writer.
+	f, err := os.CreateTemp(filepath.Dir(s.persistPath), filepath.Base(s.persistPath)+".*.tmp")
+	if err != nil {
+		log.Errorf("persist: create temp file: %v", err)
+		return
+	}
+	tmp := f.Name()
+
+	if _, err := f.Write(data); err != nil {
+		f.Close() //nolint:errcheck
+		removeTemp(tmp)
 		log.Errorf("persist: write error: %v", err)
+		return
+	}
+	if err := f.Close(); err != nil {
+		removeTemp(tmp)
+		log.Errorf("persist: close error: %v", err)
 		return
 	}
 	if err := os.Rename(tmp, s.persistPath); err != nil {
 		log.Errorf("persist: rename error: %v", err)
-		if removeErr := os.Remove(tmp); removeErr != nil {
-			log.Errorf("persist: failed to remove temp file: %v", removeErr)
-		}
+		removeTemp(tmp)
 	}
 }
 
-// LoadState loads persisted state from disk into the store.
-// Returns nil if the file does not exist. Errors are returned (fatal on startup).
-func (s *APIServer) LoadState() error {
-	if s.persistPath == "" {
-		return nil
+// removeTemp deletes an abandoned temp file, logging a failure to do so.
+func removeTemp(path string) {
+	if err := os.Remove(path); err != nil {
+		log.Errorf("persist: failed to remove temp file: %v", err)
 	}
+}
+
+// LoadState loads persisted state from disk into the store. It never fails the
+// caller: aborting startup here would take down every zone in the Corefile, not
+// just this plugin. An existing file that cannot be read or parsed instead
+// leaves the store empty AND suppresses further writes to that file, so the
+// records it may still hold survive until a full state replacement arrives.
+// Individual bad entries are skipped without suppressing anything.
+func (s *APIServer) LoadState() {
+	if s.persistPath == "" {
+		return
+	}
+
+	s.cleanupTempFiles()
 
 	data, err := os.ReadFile(s.persistPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
+		if !os.IsNotExist(err) {
+			log.Errorf("persist: cannot read %s, starting empty and not writing to it: %v", s.persistPath, err)
+			s.suppressPersist()
 		}
-		return fmt.Errorf("persist: read %s: %w", s.persistPath, err)
+		return
 	}
 
 	var state statePayload
 	if err := json.Unmarshal(data, &state); err != nil {
-		return fmt.Errorf("persist: parse %s: %w", s.persistPath, err)
+		log.Errorf("persist: cannot parse %s, starting empty and not writing to it: %v", s.persistPath, err)
+		s.suppressPersist()
+		return
+	}
+
+	if len(state.Services) > maxServices {
+		log.Errorf("persist: %s holds %d services, exceeding the maximum %d; starting empty and not writing to it",
+			s.persistPath, len(state.Services), maxServices)
+		s.suppressPersist()
+		return
 	}
 
 	services := make(map[string]RecordSet, len(state.Services))
@@ -226,8 +283,38 @@ func (s *APIServer) LoadState() error {
 	} else {
 		log.Infof("persist: loaded %d/%d services from %s (skipped %d invalid)", len(services), total, s.persistPath, skipped)
 	}
+}
 
-	return nil
+// suppressPersist stops persistState from writing until a full state
+// replacement takes over the file.
+func (s *APIServer) suppressPersist() {
+	s.persistMu.Lock()
+	s.loadFailed = true
+	s.persistMu.Unlock()
+}
+
+// resumePersist re-enables writing after the controller has replaced the whole
+// store, which makes the in-memory state authoritative again.
+func (s *APIServer) resumePersist() {
+	s.persistMu.Lock()
+	s.loadFailed = false
+	s.persistMu.Unlock()
+}
+
+// cleanupTempFiles removes temp files abandoned by a process that died between
+// writing one and renaming it into place. Without this they accumulate, since
+// each carries a random suffix rather than a single reused name.
+func (s *APIServer) cleanupTempFiles() {
+	pattern := filepath.Join(filepath.Dir(s.persistPath), filepath.Base(s.persistPath)+".*.tmp")
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return
+	}
+	for _, m := range matches {
+		if err := os.Remove(m); err != nil {
+			log.Warningf("persist: failed to remove abandoned temp file %s: %v", m, err)
+		}
+	}
 }
 
 // --- Middleware ---
@@ -422,7 +509,10 @@ func (s *APIServer) handlePutService(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("name %q is outside the configured zone", name))
 		return
 	}
-	s.store.Put(fqdn, rs)
+	if err := s.store.Put(fqdn, rs); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	log.Infof("API PUT %s records=%v from %s", fqdn, rs.Records, r.RemoteAddr)
 	s.persistState()
@@ -473,6 +563,11 @@ func (s *APIServer) handleAddRecords(w http.ResponseWriter, r *http.Request) {
 
 	if len(req.Records) == 0 {
 		writeJSONError(w, http.StatusBadRequest, "records must not be empty")
+		return
+	}
+
+	if err := validateTTL(req.TTL); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -589,6 +684,12 @@ func (s *APIServer) handlePutState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(state.Services) > maxServices {
+		writeJSONError(w, http.StatusBadRequest,
+			fmt.Sprintf("too many services: %d exceeds maximum %d", len(state.Services), maxServices))
+		return
+	}
+
 	services := make(map[string]RecordSet, len(state.Services))
 	for name, entry := range state.Services {
 		rs, err := validateServiceEntry(name, entry)
@@ -609,6 +710,9 @@ func (s *APIServer) handlePutState(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.store.ReplaceAll(services)
+	// The controller has restated the whole store, so the in-memory state is
+	// authoritative again and may take over a file that failed to load.
+	s.resumePersist()
 
 	log.Infof("API PUT /v1/state count=%d from %s", len(services), r.RemoteAddr)
 	s.persistState()

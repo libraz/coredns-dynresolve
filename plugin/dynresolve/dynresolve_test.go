@@ -8,19 +8,33 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coredns/coredns/plugin"
 	"github.com/coredns/coredns/plugin/pkg/dnstest"
 	"github.com/coredns/coredns/plugin/test"
 	"github.com/miekg/dns"
 )
 
-// mockSource implements Source for testing.
+// mockSource implements Source for testing. known simulates the "ever
+// registered" set that StateStore tracks separately from live data, so tests
+// can model a name being registered and later deleted without relying on
+// ServeDNS having queried it first.
 type mockSource struct {
-	data map[string]RecordSet
+	data  map[string]RecordSet
+	known map[string]bool
 }
 
 func (m *mockSource) Get(name string) (RecordSet, bool) {
 	rs, ok := m.data[name]
 	return rs, ok
+}
+
+func (m *mockSource) Has(name string) bool {
+	_, ok := m.data[name]
+	return ok
+}
+
+func (m *mockSource) Known(name string) bool {
+	return m.known[name]
 }
 
 // panicSource panics on Get for testing panic recovery.
@@ -29,6 +43,10 @@ type panicSource struct{}
 func (p *panicSource) Get(_ string) (RecordSet, bool) {
 	panic("intentional panic for testing")
 }
+
+func (p *panicSource) Has(_ string) bool { return false }
+
+func (p *panicSource) Known(_ string) bool { return false }
 
 func newTestHandler(source Source, fallbackIP net.IP) *DynResolve {
 	return &DynResolve{
@@ -125,6 +143,101 @@ func TestServeDNS_NonAQuery_NextPlugin(t *testing.T) {
 
 		if code != dns.RcodeNameError {
 			t.Errorf("qtype %d: expected rcode %d (from next handler), got %d", qtype, dns.RcodeNameError, code)
+		}
+	}
+}
+
+// trackingHandler records whether it was invoked, to prove Next was not
+// reached when the plugin answers a query itself (e.g. NODATA).
+type trackingHandler struct {
+	called bool
+	rcode  int
+}
+
+func (h *trackingHandler) Name() string { return "tracking" }
+
+func (h *trackingHandler) ServeDNS(_ context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
+	h.called = true
+	m := new(dns.Msg)
+	m.SetRcode(r, h.rcode)
+	if err := w.WriteMsg(m); err != nil {
+		return dns.RcodeServerFailure, err
+	}
+	return h.rcode, nil
+}
+
+func TestServeDNS_NonAQuery_OwnedName_NoData(t *testing.T) {
+	source := &mockSource{data: map[string]RecordSet{
+		"svc.local.": {Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5},
+	}}
+
+	qtypes := []uint16{dns.TypeAAAA, dns.TypeMX, dns.TypeTXT}
+	for _, qtype := range qtypes {
+		next := &trackingHandler{rcode: dns.RcodeNameError}
+		handler := &DynResolve{
+			Next:   next,
+			source: source,
+			cache:  NewCache(100 * time.Millisecond),
+			ttl:    5,
+		}
+
+		req := new(dns.Msg)
+		req.SetQuestion("svc.local.", qtype)
+		rec := dnstest.NewRecorder(&test.ResponseWriter{})
+
+		code, err := handler.ServeDNS(context.TODO(), rec, req)
+
+		if err != nil {
+			t.Fatalf("qtype %d: unexpected error: %v", qtype, err)
+		}
+		if code != dns.RcodeSuccess {
+			t.Errorf("qtype %d: expected rcode %d (NOERROR/NODATA), got %d", qtype, dns.RcodeSuccess, code)
+		}
+		if rec.Msg == nil {
+			t.Fatalf("qtype %d: expected response message", qtype)
+		}
+		if len(rec.Msg.Answer) != 0 {
+			t.Errorf("qtype %d: expected 0 answers (NODATA), got %d", qtype, len(rec.Msg.Answer))
+		}
+		if !rec.Msg.Authoritative {
+			t.Errorf("qtype %d: expected Authoritative flag to be true", qtype)
+		}
+		if next.called {
+			t.Errorf("qtype %d: expected Next handler NOT to be reached for an owned name", qtype)
+		}
+	}
+}
+
+func TestServeDNS_ANYQuery_ServedFromARecords(t *testing.T) {
+	source := &mockSource{data: map[string]RecordSet{
+		"svc.local.": {Type: dns.TypeA, Records: []string{"10.0.0.1", "10.0.0.2"}, TTL: 5},
+	}}
+	handler := newTestHandler(source, nil)
+
+	req := new(dns.Msg)
+	req.SetQuestion("svc.local.", dns.TypeANY)
+	rec := dnstest.NewRecorder(&test.ResponseWriter{})
+
+	code, err := handler.ServeDNS(context.TODO(), rec, req)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if code != dns.RcodeSuccess {
+		t.Errorf("expected rcode %d, got %d", dns.RcodeSuccess, code)
+	}
+	if len(rec.Msg.Answer) != 2 {
+		t.Fatalf("expected 2 answers, got %d", len(rec.Msg.Answer))
+	}
+
+	expectedIPs := []string{"10.0.0.1", "10.0.0.2"}
+	for i, rr := range rec.Msg.Answer {
+		a, ok := rr.(*dns.A)
+		if !ok {
+			t.Fatalf("answer[%d]: expected A record", i)
+		}
+		if a.A.String() != expectedIPs[i] {
+			t.Errorf("answer[%d]: expected %s, got %s", i, expectedIPs[i], a.A.String())
 		}
 	}
 }
@@ -229,10 +342,14 @@ func TestServeDNS_FallbackIP_UnknownName_NextPlugin(t *testing.T) {
 }
 
 func TestServeDNS_FallbackIP_KnownName(t *testing.T) {
-	// Fallback should apply to names that were previously resolved.
-	source := &mockSource{data: map[string]RecordSet{
-		"svc.local.": {Type: dns.TypeA, Records: []string{"10.0.0.50"}, TTL: 5},
-	}}
+	// Fallback should apply to names ever registered via the API/store,
+	// regardless of whether they were ever DNS-queried before deletion.
+	source := &mockSource{
+		data: map[string]RecordSet{
+			"svc.local.": {Type: dns.TypeA, Records: []string{"10.0.0.50"}, TTL: 5},
+		},
+		known: map[string]bool{"svc.local.": true},
+	}
 	handler := &DynResolve{
 		Next:       test.NextHandler(dns.RcodeNameError, nil),
 		source:     source,
@@ -241,7 +358,7 @@ func TestServeDNS_FallbackIP_KnownName(t *testing.T) {
 		ttl:        5,
 	}
 
-	// First query: populates cache and marks name as known.
+	// First query: populates the cache from the source.
 	req := new(dns.Msg)
 	req.SetQuestion("svc.local.", dns.TypeA)
 	rec := dnstest.NewRecorder(&test.ResponseWriter{})
@@ -253,7 +370,8 @@ func TestServeDNS_FallbackIP_KnownName(t *testing.T) {
 	time.Sleep(15 * time.Millisecond)
 	handler.cache.evict()
 
-	// Second query: should get fallback IP (name is known but evicted).
+	// Second query: should get fallback IP (name was registered, though its
+	// record is gone and the cache entry evicted).
 	req2 := new(dns.Msg)
 	req2.SetQuestion("svc.local.", dns.TypeA)
 	rec2 := dnstest.NewRecorder(&test.ResponseWriter{})
@@ -294,9 +412,12 @@ func assertARecord(t *testing.T, msg *dns.Msg, expectedIP string) {
 // "other.local." is managed by a different plugin (e.g. file) in the
 // same zone. Without the fix, both would incorrectly get fallback IP.
 func TestServeDNS_FallbackScope_RegisteredVsUnregistered(t *testing.T) {
-	source := &mockSource{data: map[string]RecordSet{
-		"app.local.": {Type: dns.TypeA, Records: []string{"10.0.0.50"}, TTL: 5},
-	}}
+	source := &mockSource{
+		data: map[string]RecordSet{
+			"app.local.": {Type: dns.TypeA, Records: []string{"10.0.0.50"}, TTL: 5},
+		},
+		known: map[string]bool{"app.local.": true},
+	}
 	// Next handler simulates the file plugin returning a real record.
 	nextHandler := test.NextHandler(dns.RcodeSuccess, nil)
 	handler := &DynResolve{
@@ -368,9 +489,12 @@ func TestServeDNS_FallbackScope_RegisteredVsUnregistered(t *testing.T) {
 // TestServeDNS_FallbackPriority verifies the full fallback chain:
 // fresh cache > source > stale cache > fallback IP (known only) > next plugin.
 func TestServeDNS_FallbackPriority(t *testing.T) {
-	source := &mockSource{data: map[string]RecordSet{
-		"svc.local.": {Type: dns.TypeA, Records: []string{"10.0.0.10"}, TTL: 5},
-	}}
+	source := &mockSource{
+		data: map[string]RecordSet{
+			"svc.local.": {Type: dns.TypeA, Records: []string{"10.0.0.10"}, TTL: 5},
+		},
+		known: map[string]bool{"svc.local.": true},
+	}
 	handler := &DynResolve{
 		Next:       test.NextHandler(dns.RcodeNameError, nil),
 		source:     source,
@@ -488,7 +612,7 @@ func TestServeDNS_PanicRecovery(t *testing.T) {
 	req.SetQuestion("panic.local.", dns.TypeA)
 	rec := dnstest.NewRecorder(&test.ResponseWriter{})
 
-	// Should not panic, and should return SERVFAIL.
+	// Should not panic, and should write a SERVFAIL reply itself.
 	var code int
 	var err error
 	func() {
@@ -500,8 +624,14 @@ func TestServeDNS_PanicRecovery(t *testing.T) {
 		code, err = handler.ServeDNS(context.TODO(), rec, req)
 	}()
 
-	if code != dns.RcodeServerFailure {
-		t.Errorf("expected SERVFAIL (%d), got %d", dns.RcodeServerFailure, code)
+	// The SERVFAIL is already on the wire, so the returned rcode must be one
+	// plugin.ClientWrite accepts as written. Returning SERVFAIL here would make
+	// the server layer send a second response for the same query.
+	if code != dns.RcodeSuccess {
+		t.Errorf("expected rcode %d (reply already written), got %d", dns.RcodeSuccess, code)
+	}
+	if !plugin.ClientWrite(code) {
+		t.Errorf("rcode %d makes the server layer write a duplicate response", code)
 	}
 	if err == nil {
 		t.Error("expected non-nil error from panic recovery")
@@ -630,5 +760,98 @@ func TestBuildA_Empty(t *testing.T) {
 	answers := buildA("svc.local.", 10, []string{})
 	if len(answers) != 0 {
 		t.Errorf("expected 0 answers, got %d", len(answers))
+	}
+}
+
+// TestServeDNS_Owns_KnownWithFallback_NonAQuery_NoData verifies the owns()
+// predicate: a name absent from the store but ever registered, with a
+// fallback IP configured, must answer NODATA for a non-A query rather than
+// delegate — so A and non-A queries agree on which names this plugin owns.
+func TestServeDNS_Owns_KnownWithFallback_NonAQuery_NoData(t *testing.T) {
+	source := &mockSource{
+		data:  map[string]RecordSet{},
+		known: map[string]bool{"gone.local.": true},
+	}
+	next := &trackingHandler{rcode: dns.RcodeNameError}
+	handler := &DynResolve{
+		Next:       next,
+		source:     source,
+		cache:      NewCache(100 * time.Millisecond),
+		fallbackIP: net.ParseIP("10.0.0.1").To4(),
+		ttl:        5,
+	}
+
+	req := new(dns.Msg)
+	req.SetQuestion("gone.local.", dns.TypeAAAA)
+	rec := dnstest.NewRecorder(&test.ResponseWriter{})
+
+	code, err := handler.ServeDNS(context.TODO(), rec, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if code != dns.RcodeSuccess {
+		t.Errorf("expected rcode %d (NOERROR/NODATA), got %d", dns.RcodeSuccess, code)
+	}
+	if rec.Msg == nil || len(rec.Msg.Answer) != 0 {
+		t.Errorf("expected NODATA, got %v", rec.Msg)
+	}
+	if next.called {
+		t.Error("expected Next handler NOT to be reached for a name owned via the fallback scope")
+	}
+}
+
+// TestServeDNS_NoData_CarriesSOA_WhenZoneConfigured verifies that a NODATA
+// reply synthesizes exactly one SOA record in the authority section when the
+// plugin is configured with a zone, with Minttl matching the configured TTL.
+func TestServeDNS_NoData_CarriesSOA_WhenZoneConfigured(t *testing.T) {
+	source := &mockSource{data: map[string]RecordSet{
+		"svc.local.": {Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5},
+	}}
+	handler := &DynResolve{
+		Next:   test.NextHandler(dns.RcodeNameError, nil),
+		source: source,
+		cache:  NewCache(100 * time.Millisecond),
+		ttl:    5,
+		zone:   "local.",
+	}
+
+	req := new(dns.Msg)
+	req.SetQuestion("svc.local.", dns.TypeAAAA)
+	rec := dnstest.NewRecorder(&test.ResponseWriter{})
+	handler.ServeDNS(context.TODO(), rec, req)
+
+	if rec.Msg == nil {
+		t.Fatal("expected response message")
+	}
+	if len(rec.Msg.Ns) != 1 {
+		t.Fatalf("expected exactly 1 record in Ns, got %d", len(rec.Msg.Ns))
+	}
+	soa, ok := rec.Msg.Ns[0].(*dns.SOA)
+	if !ok {
+		t.Fatalf("expected SOA record, got %T", rec.Msg.Ns[0])
+	}
+	if soa.Minttl != handler.ttl {
+		t.Errorf("expected SOA Minttl %d, got %d", handler.ttl, soa.Minttl)
+	}
+}
+
+// TestServeDNS_NoData_NoSOA_WhenZoneEmpty verifies a NODATA reply carries no
+// SOA when the plugin was configured without a zone.
+func TestServeDNS_NoData_NoSOA_WhenZoneEmpty(t *testing.T) {
+	source := &mockSource{data: map[string]RecordSet{
+		"svc.local.": {Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5},
+	}}
+	handler := newTestHandler(source, nil) // zone left empty
+
+	req := new(dns.Msg)
+	req.SetQuestion("svc.local.", dns.TypeAAAA)
+	rec := dnstest.NewRecorder(&test.ResponseWriter{})
+	handler.ServeDNS(context.TODO(), rec, req)
+
+	if rec.Msg == nil {
+		t.Fatal("expected response message")
+	}
+	if len(rec.Msg.Ns) != 0 {
+		t.Errorf("expected no SOA when zone is unconfigured, got %d records in Ns", len(rec.Msg.Ns))
 	}
 }

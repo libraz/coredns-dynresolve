@@ -35,6 +35,25 @@ func TestStateStore_PutAndGet(t *testing.T) {
 	}
 }
 
+func TestStateStore_Get_DeepCopy(t *testing.T) {
+	s := NewStateStore()
+	s.Put("svc.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5})
+
+	rs, ok := s.Get("svc.local.")
+	if !ok {
+		t.Fatal("expected entry to exist")
+	}
+	rs.Records[0] = "9.9.9.9"
+
+	got, ok := s.Get("svc.local.")
+	if !ok {
+		t.Fatal("expected entry to still exist")
+	}
+	if got.Records[0] != "10.0.0.1" {
+		t.Errorf("store was mutated via Get: got %s", got.Records[0])
+	}
+}
+
 func TestStateStore_GetAll_DeepCopy(t *testing.T) {
 	s := NewStateStore()
 	s.Put("svc.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5})
@@ -274,4 +293,188 @@ func TestStateStore_ConcurrentAccess(_ *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+// --- Known registry tests (moved from cache_test.go: the "ever registered"
+// set now lives on StateStore, not Cache) ---
+
+func TestStateStore_Known_NeverRegistered(t *testing.T) {
+	s := NewStateStore()
+	if s.Known("never-registered.local.") {
+		t.Error("expected Known to return false for a name never registered")
+	}
+}
+
+func TestStateStore_Known_AfterPut(t *testing.T) {
+	s := NewStateStore()
+	s.Put("svc.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5})
+
+	if !s.Known("svc.local.") {
+		t.Error("expected Known to return true after Put")
+	}
+}
+
+func TestStateStore_Known_SurvivesDelete(t *testing.T) {
+	s := NewStateStore()
+	s.Put("svc.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5})
+	s.Delete("svc.local.")
+
+	if !s.Known("svc.local.") {
+		t.Error("expected Known to survive Delete")
+	}
+	if s.Has("svc.local.") {
+		t.Error("expected Has to return false after Delete")
+	}
+}
+
+func TestStateStore_Known_SurvivesReplaceAllOmission(t *testing.T) {
+	s := NewStateStore()
+	s.Put("old.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5})
+	s.ReplaceAll(map[string]RecordSet{
+		"new.local.": {Type: dns.TypeA, Records: []string{"10.0.0.2"}, TTL: 5},
+	})
+
+	if !s.Known("old.local.") {
+		t.Error("expected Known to survive a ReplaceAll that omits the name")
+	}
+	if s.Has("old.local.") {
+		t.Error("expected Has to return false after ReplaceAll omits the name")
+	}
+}
+
+func TestStateStore_Known_AfterAddRecords_NewName(t *testing.T) {
+	s := NewStateStore()
+	if _, err := s.AddRecords("new.local.", []string{"10.0.0.1"}, 5); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if !s.Known("new.local.") {
+		t.Error("expected Known to return true after AddRecords creates a new service")
+	}
+}
+
+// --- Service count cap tests ---
+
+// TestStateStore_Known_PruneKeepsWholeReplaceAllPayload covers the one path
+// where the rebuild can fire partway through marking a batch: ReplaceAll marks
+// each name of the new payload in turn, so a prune tripped mid-loop must not
+// drop the names already marked. It cannot, because ReplaceAll installs the
+// payload as the live set before marking and the rebuild sources from there.
+func TestStateStore_Known_PruneKeepsWholeReplaceAllPayload(t *testing.T) {
+	s := NewStateStore()
+
+	// Fill the registry to its cap without growing the live set, so the first
+	// mark inside ReplaceAll is the one that trips the prune.
+	for i := range maxKnownNames {
+		name := fmt.Sprintf("cycled%d.local.", i)
+		s.Put(name, RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5})
+		s.Delete(name)
+	}
+
+	payload := make(map[string]RecordSet, 50)
+	for i := range 50 {
+		payload[fmt.Sprintf("bulk%d.local.", i)] = RecordSet{
+			Type: dns.TypeA, Records: []string{"10.0.0.2"}, TTL: 5,
+		}
+	}
+	s.ReplaceAll(payload)
+
+	for name := range payload {
+		if !s.Known(name) {
+			t.Errorf("%s from the replacement payload is not known after the prune", name)
+		}
+	}
+	if len(s.known) != len(payload) {
+		t.Errorf("expected the pruned registry to hold exactly the %d payload names, got %d",
+			len(payload), len(s.known))
+	}
+}
+
+func fillToCapacity(t *testing.T, s *StateStore) {
+	t.Helper()
+	for i := range maxServices {
+		name := fmt.Sprintf("svc%d.local.", i)
+		if err := s.Put(name, RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5}); err != nil {
+			t.Fatalf("unexpected error filling to capacity at %s: %v", name, err)
+		}
+	}
+}
+
+func TestStateStore_Put_NewKeyAtCapacity_Errors(t *testing.T) {
+	s := NewStateStore()
+	fillToCapacity(t, s)
+
+	if err := s.Put("overflow.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.2"}, TTL: 5}); err == nil {
+		t.Error("expected error adding a new key at capacity")
+	}
+}
+
+func TestStateStore_Put_UpdateExistingAtCapacity_Allowed(t *testing.T) {
+	s := NewStateStore()
+	fillToCapacity(t, s)
+
+	// Updating an existing key must still succeed at capacity: it does not
+	// grow the service count.
+	if err := s.Put("svc0.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.99"}, TTL: 5}); err != nil {
+		t.Errorf("expected update of existing key at capacity to succeed, got %v", err)
+	}
+	rs, ok := s.Get("svc0.local.")
+	if !ok || rs.Records[0] != "10.0.0.99" {
+		t.Errorf("expected updated record 10.0.0.99, got ok=%v rs=%v", ok, rs)
+	}
+}
+
+func TestStateStore_AddRecords_NewServiceAtCapacity_Errors(t *testing.T) {
+	s := NewStateStore()
+	fillToCapacity(t, s)
+
+	if _, err := s.AddRecords("overflow.local.", []string{"10.0.0.2"}, 5); err == nil {
+		t.Error("expected error creating a new service via AddRecords at capacity")
+	}
+}
+
+// TestStateStore_MarkKnown_PrunesAtCapacity verifies that the known-name
+// registry is bounded independently of maxServices: Delete never clears it
+// (a deleted name must keep resolving to the fallback IP), so a deployment
+// that cycles through many distinct names would otherwise grow it forever.
+// Driving this through Put/Delete (rather than writing s.known directly)
+// runs in well under a second, so no internals shortcut is needed.
+func TestStateStore_MarkKnown_PrunesAtCapacity(t *testing.T) {
+	s := NewStateStore()
+
+	// A live service that must survive the prune.
+	s.Put("keep1.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5})
+
+	// Registered then deleted well before the registry fills up: must be
+	// dropped once the registry is rebuilt from the live set.
+	s.Put("deleted-early.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.2"}, TTL: 5})
+	s.Delete("deleted-early.local.")
+
+	// Grow the registry to just below its cap without growing the live
+	// service count: register then immediately delete a stream of distinct
+	// names, each adding one entry to the known-registry but not to services.
+	for i := range maxKnownNames - 2 {
+		name := fmt.Sprintf("cycled%d.local.", i)
+		s.Put(name, RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.3"}, TTL: 5})
+		s.Delete(name)
+	}
+
+	// One more registration crosses maxKnownNames and must trigger the prune.
+	s.Put("keep2.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.4"}, TTL: 5})
+
+	if len(s.known) >= maxKnownNames {
+		t.Fatalf("expected the registry to be pruned below %d, got %d", maxKnownNames, len(s.known))
+	}
+	if len(s.known) != 2 {
+		t.Errorf("expected the pruned registry to hold exactly the 2 live services, got %d", len(s.known))
+	}
+	if !s.Known("keep1.local.") {
+		t.Error("expected a live service to survive the prune")
+	}
+	if !s.Known("keep2.local.") {
+		t.Error("expected the name that triggered the prune to survive it")
+	}
+	if s.Known("deleted-early.local.") {
+		t.Error("expected a name deleted before the prune to be dropped by it")
+	}
 }

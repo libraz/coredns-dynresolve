@@ -82,6 +82,47 @@ func TestValidateServiceEntry_TooManyRecords(t *testing.T) {
 	}
 }
 
+func TestValidateServiceEntry_TTLExceedsMax(t *testing.T) {
+	_, err := validateServiceEntry("svc.local", serviceEntry{Type: "A", Records: []string{"10.0.0.1"}, TTL: 4294967295})
+	if err == nil {
+		t.Error("expected error for TTL exceeding maximum")
+	}
+}
+
+func TestValidateServiceEntry_TTLAtMax(t *testing.T) {
+	rs, err := validateServiceEntry("svc.local", serviceEntry{Type: "A", Records: []string{"10.0.0.1"}, TTL: maxTTL})
+	if err != nil {
+		t.Fatalf("expected TTL at max to be accepted: %v", err)
+	}
+	if rs.TTL != maxTTL {
+		t.Errorf("expected TTL %d, got %d", maxTTL, rs.TTL)
+	}
+}
+
+func TestValidateTTL_Zero(t *testing.T) {
+	if err := validateTTL(0); err != nil {
+		t.Errorf("expected TTL 0 to be accepted (plugin default), got %v", err)
+	}
+}
+
+func TestValidateTTL_MaxAccepted(t *testing.T) {
+	if err := validateTTL(maxTTL); err != nil {
+		t.Errorf("expected TTL %d (max) to be accepted, got %v", maxTTL, err)
+	}
+}
+
+func TestValidateTTL_ExceedsMax(t *testing.T) {
+	if err := validateTTL(maxTTL + 1); err == nil {
+		t.Error("expected error for TTL exceeding maximum by 1")
+	}
+}
+
+func TestValidateTTL_MaxUint32Rejected(t *testing.T) {
+	if err := validateTTL(4294967295); err == nil {
+		t.Error("expected error for TTL 4294967295 (math.MaxUint32)")
+	}
+}
+
 func TestValidateServiceName_Valid(t *testing.T) {
 	valid := []string{"valkey", "web-server", "svc01", "a", "my-app-v2"}
 	for _, name := range valid {

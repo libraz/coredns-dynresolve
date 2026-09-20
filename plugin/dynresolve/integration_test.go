@@ -209,9 +209,12 @@ func TestIntegration_NonAQuery(t *testing.T) {
 
 	env.seed("valkey.service.local", "10.0.0.12")
 
+	// The name exists with A records, so AAAA is NODATA, not a failure.
 	r := env.query("valkey.service.local", dns.TypeAAAA)
-	if r.Rcode != dns.RcodeServerFailure {
-		t.Errorf("expected SERVFAIL for AAAA, got %s", dns.RcodeToString[r.Rcode])
+	assertRcode(t, r, dns.RcodeSuccess)
+	assertAnswerCount(t, r, 0)
+	if !r.Authoritative {
+		t.Error("expected an authoritative NODATA response")
 	}
 }
 
@@ -514,10 +517,27 @@ func TestIntegration_UnsupportedQueryTypes(t *testing.T) {
 	env.seed("valkey.service.local", "10.0.0.12")
 
 	qtypes := []uint16{dns.TypeAAAA, dns.TypeMX, dns.TypeTXT, dns.TypeCNAME, dns.TypeNS, dns.TypeSOA, dns.TypeSRV, dns.TypePTR}
+
+	// A name the plugin owns answers NODATA for every type it has no records of.
 	for _, qtype := range qtypes {
 		r := env.query("valkey.service.local", qtype)
+		if r.Rcode != dns.RcodeSuccess {
+			t.Errorf("owned name, qtype %s: expected NOERROR, got %s",
+				dns.TypeToString[qtype], dns.RcodeToString[r.Rcode])
+			continue
+		}
+		if len(r.Answer) != 0 {
+			t.Errorf("owned name, qtype %s: expected 0 answers, got %d", dns.TypeToString[qtype], len(r.Answer))
+		}
+	}
+
+	// A name it does not own is still delegated, and with no plugin after
+	// dynresolve in this Corefile that surfaces as SERVFAIL.
+	for _, qtype := range qtypes {
+		r := env.query("absent.service.local", qtype)
 		if r.Rcode != dns.RcodeServerFailure {
-			t.Errorf("qtype %s: expected SERVFAIL, got %s", dns.TypeToString[qtype], dns.RcodeToString[r.Rcode])
+			t.Errorf("unowned name, qtype %s: expected SERVFAIL (delegated), got %s",
+				dns.TypeToString[qtype], dns.RcodeToString[r.Rcode])
 		}
 	}
 }

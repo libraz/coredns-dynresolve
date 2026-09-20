@@ -37,6 +37,7 @@ func setup(c *caddy.Controller) error {
 		cache:      cache,
 		fallbackIP: cfg.fallbackIP,
 		ttl:        cfg.ttl,
+		zone:       dnsserver.GetConfig(c).Zone,
 	}
 
 	apiCfg := apiConfig{
@@ -52,9 +53,7 @@ func setup(c *caddy.Controller) error {
 	apiServer := NewAPIServer(apiCfg, store)
 
 	c.OnStartup(func() error {
-		if err := apiServer.LoadState(); err != nil {
-			return err
-		}
+		apiServer.LoadState()
 		return apiServer.Start()
 	})
 

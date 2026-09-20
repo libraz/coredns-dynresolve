@@ -9,26 +9,42 @@ import (
 
 // StateStore is a thread-safe shared store for DNS service records.
 // It implements the Source interface for read access and provides
-// write methods for FileSource and APIServer.
+// write methods for the APIServer.
+//
+// Besides the live service map it keeps a registry of every name ever
+// registered. That registry outlives deletion, so the fallback IP can be
+// scoped to names this plugin has been responsible for without also covering
+// names it has never heard of — a deleted name keeps resolving to the fallback
+// rather than disappearing, which is the point of having one.
+//
+// The registry is therefore not cleared by Delete or RemoveRecords. It is
+// bounded instead: see maxKnownNames.
 type StateStore struct {
 	mu       sync.RWMutex
 	services map[string]RecordSet
+	known    map[string]bool
 }
 
 // NewStateStore creates a new empty StateStore.
 func NewStateStore() *StateStore {
 	return &StateStore{
 		services: make(map[string]RecordSet),
+		known:    make(map[string]bool),
 	}
 }
 
-// Get returns the record set for the given FQDN.
+// Get returns a deep copy of the record set for the given FQDN.
 // Implements the Source interface.
 func (s *StateStore) Get(name string) (RecordSet, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rs, ok := s.services[name]
-	return rs, ok
+	if !ok {
+		return RecordSet{}, false
+	}
+	records := make([]string, len(rs.Records))
+	copy(records, rs.Records)
+	return RecordSet{Type: rs.Type, Records: records, TTL: rs.TTL}, true
 }
 
 // GetAll returns a deep copy of all services.
@@ -44,12 +60,56 @@ func (s *StateStore) GetAll() map[string]RecordSet {
 	return cp
 }
 
+// maxKnownNames bounds the registry of names ever registered. Reaching it means
+// a deployment is cycling through distinct names faster than it retires them;
+// the registry is then rebuilt from the live services, which keeps every
+// current name eligible for the fallback and drops only already-deleted ones.
+const maxKnownNames = 10 * maxServices
+
+// markKnown records a name in the registry, first pruning it back to the live
+// set if it has grown past its bound. Callers must hold s.mu for writing.
+func (s *StateStore) markKnown(name string) {
+	if len(s.known) >= maxKnownNames {
+		pruned := make(map[string]bool, len(s.services)+1)
+		for k := range s.services {
+			pruned[k] = true
+		}
+		s.known = pruned
+		log.Warningf("known-name registry passed %d entries; pruned to the %d live services",
+			maxKnownNames, len(s.services))
+	}
+	s.known[name] = true
+}
+
+// Has reports whether a record set exists for the given FQDN, without copying
+// it. Implements the Source interface.
+func (s *StateStore) Has(name string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.services[name]
+	return ok
+}
+
+// Known reports whether the given FQDN has ever been registered, including
+// names since deleted. Implements the Source interface.
+func (s *StateStore) Known(name string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.known[name]
+}
+
 // Put adds or updates a single service entry.
 // The name must already be normalized by the caller.
-func (s *StateStore) Put(name string, rs RecordSet) {
+// Returns an error if adding a new service would exceed the service limit.
+func (s *StateStore) Put(name string, rs RecordSet) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.services[name]; !exists && len(s.services) >= maxServices {
+		return fmt.Errorf("would exceed maximum %d services (current: %d)", maxServices, len(s.services))
+	}
 	s.services[name] = rs
-	s.mu.Unlock()
+	s.markKnown(name)
+	return nil
 }
 
 // Delete removes a single service entry.
@@ -72,6 +132,9 @@ func (s *StateStore) AddRecords(name string, records []string, ttl uint32) (Reco
 	defer s.mu.Unlock()
 	rs, ok := s.services[name]
 	if !ok {
+		if len(s.services) >= maxServices {
+			return RecordSet{}, fmt.Errorf("would exceed maximum %d services (current: %d)", maxServices, len(s.services))
+		}
 		rs = RecordSet{Type: 1, TTL: ttl} // dns.TypeA = 1
 	}
 	if ttl != 0 {
@@ -94,6 +157,7 @@ func (s *StateStore) AddRecords(name string, records []string, ttl uint32) (Reco
 	}
 	rs.Records = append(rs.Records, newRecords...)
 	s.services[name] = rs
+	s.markKnown(name)
 	return rs, nil
 }
 
@@ -137,5 +201,8 @@ func (s *StateStore) ReplaceAll(services map[string]RecordSet) {
 	}
 	s.mu.Lock()
 	s.services = cp
+	for k := range cp {
+		s.markKnown(k)
+	}
 	s.mu.Unlock()
 }

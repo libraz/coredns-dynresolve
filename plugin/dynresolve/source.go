@@ -16,6 +16,11 @@ import (
 // maxDNSNameLen is the maximum length of a fully qualified domain name.
 const maxDNSNameLen = 253
 
+// maxTTL is the largest TTL accepted on write. RFC 2181 section 8 defines the
+// TTL as a 31-bit unsigned value; conforming resolvers reinterpret anything
+// above this as zero.
+const maxTTL = 1<<31 - 1
+
 // dnsLabelRe matches valid DNS label characters (RFC 1123).
 var dnsLabelRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 
@@ -24,6 +29,14 @@ type Source interface {
 	// Get returns the record set for the given FQDN.
 	// The bool indicates whether the name was found.
 	Get(name string) (RecordSet, bool)
+
+	// Has reports whether the given FQDN currently has records, without
+	// copying them. Used on query paths that only need existence.
+	Has(name string) bool
+
+	// Known reports whether the given FQDN has ever been registered,
+	// including names since deleted. Scopes the fallback IP.
+	Known(name string) bool
 }
 
 // RecordSet holds DNS records for a single name.
@@ -70,11 +83,24 @@ func validateServiceEntry(name string, entry serviceEntry) (RecordSet, error) {
 		return RecordSet{}, fmt.Errorf("too many records for %q: %d exceeds maximum %d", name, len(validRecords), maxRecordsPerService)
 	}
 
+	if err := validateTTL(entry.TTL); err != nil {
+		return RecordSet{}, fmt.Errorf("%w for %q", err, name)
+	}
+
 	return RecordSet{
 		Type:    dns.TypeA,
 		Records: validRecords,
 		TTL:     entry.TTL,
 	}, nil
+}
+
+// validateTTL checks a client-supplied TTL against the protocol ceiling.
+// Zero means "use the plugin default" and is accepted.
+func validateTTL(ttl uint32) error {
+	if ttl > maxTTL {
+		return fmt.Errorf("ttl %d exceeds maximum %d", ttl, maxTTL)
+	}
+	return nil
 }
 
 // validateServiceName checks that the name is a valid DNS label (short name)

@@ -169,52 +169,6 @@ func TestCache_Stop(_ *testing.T) {
 	c.Stop()
 }
 
-func TestCache_Known_NeverCached(t *testing.T) {
-	c := NewCache(100 * time.Millisecond)
-	defer c.Stop()
-
-	if c.Known("never-seen.", dns.TypeA) {
-		t.Error("expected Known to return false for never-cached name")
-	}
-}
-
-func TestCache_Known_AfterSet(t *testing.T) {
-	c := NewCache(100 * time.Millisecond)
-	defer c.Stop()
-
-	c.Set("svc.local.", dns.TypeA, RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5})
-
-	if !c.Known("svc.local.", dns.TypeA) {
-		t.Error("expected Known to return true after Set")
-	}
-	// Different qtype should not be known.
-	if c.Known("svc.local.", dns.TypeAAAA) {
-		t.Error("expected Known to return false for different qtype")
-	}
-}
-
-func TestCache_Known_SurvivesEviction(t *testing.T) {
-	c := NewCache(1 * time.Millisecond)
-	defer c.Stop()
-
-	c.Set("ephemeral.", dns.TypeA, RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5})
-
-	// Wait for entry to become stale and evict it.
-	time.Sleep(15 * time.Millisecond)
-	c.evict()
-
-	// Entry should be evicted from cache.
-	_, _, found := c.Get("ephemeral.", dns.TypeA)
-	if found {
-		t.Error("expected cache entry to be evicted")
-	}
-
-	// But Known should still return true.
-	if !c.Known("ephemeral.", dns.TypeA) {
-		t.Error("expected Known to survive eviction")
-	}
-}
-
 func TestCacheKey(t *testing.T) {
 	k1 := cacheKey("svc.local.", dns.TypeA)
 	k2 := cacheKey("svc.local.", dns.TypeAAAA)

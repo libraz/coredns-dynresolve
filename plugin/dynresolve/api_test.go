@@ -300,6 +300,103 @@ func TestAPI_PutState_InvalidEntry(t *testing.T) {
 	}
 }
 
+// --- TTL Ceiling Tests ---
+
+func TestAPI_PutService_TTLExceedsMax(t *testing.T) {
+	store := NewStateStore()
+	_, ts := newTestAPIServer(store)
+	defer ts.Close()
+
+	resp := doRequest(t, ts, "PUT", "/v1/services/svc.local",
+		`{"type":"A","records":["10.0.0.1"],"ttl":4294967295}`)
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400 for TTL exceeding maximum, got %d", resp.StatusCode)
+	}
+}
+
+func TestAPI_PutService_TTLAtMax_Accepted(t *testing.T) {
+	store := NewStateStore()
+	_, ts := newTestAPIServer(store)
+	defer ts.Close()
+
+	resp := doRequest(t, ts, "PUT", "/v1/services/svc.local",
+		fmt.Sprintf(`{"type":"A","records":["10.0.0.1"],"ttl":%d}`, maxTTL))
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("expected 200 for TTL at maximum, got %d", resp.StatusCode)
+	}
+}
+
+func TestAPI_PutService_TTLZero_Accepted(t *testing.T) {
+	store := NewStateStore()
+	_, ts := newTestAPIServer(store)
+	defer ts.Close()
+
+	resp := doRequest(t, ts, "PUT", "/v1/services/svc.local",
+		`{"type":"A","records":["10.0.0.1"],"ttl":0}`)
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("expected 200 for TTL 0 (plugin default), got %d", resp.StatusCode)
+	}
+}
+
+func TestAPI_AddRecords_TTLExceedsMax(t *testing.T) {
+	store := NewStateStore()
+	_, ts := newTestAPIServer(store)
+	defer ts.Close()
+
+	resp := doRequest(t, ts, "POST", "/v1/services/svc.local/records",
+		`{"records":["10.0.0.1"],"ttl":4294967295}`)
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400 for TTL exceeding maximum, got %d", resp.StatusCode)
+	}
+}
+
+func TestAPI_PutState_TTLExceedsMax(t *testing.T) {
+	store := NewStateStore()
+	_, ts := newTestAPIServer(store)
+	defer ts.Close()
+
+	resp := doRequest(t, ts, "PUT", "/v1/state",
+		`{"services":{"svc.local":{"type":"A","records":["10.0.0.1"],"ttl":4294967295}}}`)
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400 for TTL exceeding maximum, got %d", resp.StatusCode)
+	}
+}
+
+// --- Bulk Service Count Cap Tests ---
+
+func TestAPI_PutState_TooManyServices(t *testing.T) {
+	store := NewStateStore()
+	_, ts := newTestAPIServer(store)
+	defer ts.Close()
+
+	var sb strings.Builder
+	sb.WriteString(`{"services":{`)
+	for i := 0; i <= maxServices; i++ {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, `"svc%d":{"type":"A","records":["10.0.0.1"],"ttl":5}`, i)
+	}
+	sb.WriteString(`}}`)
+
+	resp := doRequest(t, ts, "PUT", "/v1/state", sb.String())
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400 for exceeding maxServices (%d), got %d", maxServices, resp.StatusCode)
+	}
+}
+
 // --- Record-Level Tests ---
 
 func TestAPI_AddRecords_ToExisting(t *testing.T) {
@@ -1208,9 +1305,7 @@ func TestAPI_Persist_LoadOnStartup(t *testing.T) {
 	defer ts.Close()
 
 	// Load persisted state.
-	if err := api.LoadState(); err != nil {
-		t.Fatalf("LoadState error: %v", err)
-	}
+	api.LoadState()
 
 	// Verify state was loaded.
 	rs, ok := store.Get("valkey.service.local.")
@@ -1227,9 +1322,16 @@ func TestAPI_Persist_FileNotExist(t *testing.T) {
 	api, ts := newTestAPIServerWithPersist(store, "service.local.", "/nonexistent/path/state.json")
 	defer ts.Close()
 
-	// LoadState should succeed when file doesn't exist.
-	if err := api.LoadState(); err != nil {
-		t.Fatalf("LoadState should not error for missing file: %v", err)
+	// A missing file is a normal first run: the store stays empty and, unlike a
+	// file that failed to load, persistence must NOT be suppressed — otherwise
+	// a fresh deployment would never write its state at all.
+	api.LoadState()
+
+	if len(store.GetAll()) != 0 {
+		t.Errorf("expected an empty store, got %d entries", len(store.GetAll()))
+	}
+	if api.loadFailed {
+		t.Error("a missing persist file must not suppress persistence")
 	}
 }
 
@@ -1349,16 +1451,82 @@ func TestAPI_Persist_LoadState_InvalidEntries(t *testing.T) {
 	api, ts := newTestAPIServerWithPersist(store, "service.local.", path)
 	defer ts.Close()
 
-	// LoadState should succeed (non-fatal) but skip invalid entries.
-	err := api.LoadState()
-	if err != nil {
-		t.Fatalf("LoadState should not fail for partial invalid entries: %v", err)
-	}
+	// LoadState is non-fatal and skips invalid entries.
+	api.LoadState()
 
 	// Valid entry should be loaded.
 	_, ok := store.Get("good.service.local.")
 	if !ok {
 		t.Error("expected valid entry to be loaded")
+	}
+}
+
+func TestAPI_Persist_LoadState_UnparseableJSON(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	os.WriteFile(path, []byte(`not json at all`), 0o644)
+
+	store := NewStateStore()
+	// A corrupt reload must not destroy good in-memory state: pre-populate
+	// before LoadState and confirm it survives, rather than asserting an
+	// empty store stays empty (which would pass either way).
+	store.Put("keep.service.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.9"}, TTL: 5})
+	api, ts := newTestAPIServerWithPersist(store, "service.local.", path)
+	defer ts.Close()
+
+	api.LoadState()
+
+	rs, ok := store.Get("keep.service.local.")
+	if !ok || rs.Records[0] != "10.0.0.9" {
+		t.Errorf("expected pre-existing entry to survive an unparseable persist file, got ok=%v rs=%v", ok, rs)
+	}
+}
+
+func TestAPI_Persist_LoadState_TruncatedJSON(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	os.WriteFile(path, []byte(`{"services":`), 0o644)
+
+	store := NewStateStore()
+	// Same rationale as TestAPI_Persist_LoadState_UnparseableJSON above.
+	store.Put("keep.service.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.9"}, TTL: 5})
+	api, ts := newTestAPIServerWithPersist(store, "service.local.", path)
+	defer ts.Close()
+
+	api.LoadState()
+
+	rs, ok := store.Get("keep.service.local.")
+	if !ok || rs.Records[0] != "10.0.0.9" {
+		t.Errorf("expected pre-existing entry to survive a truncated persist file, got ok=%v rs=%v", ok, rs)
+	}
+}
+
+func TestAPI_Persist_LoadState_TooManyServices(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+
+	var sb strings.Builder
+	sb.WriteString(`{"services":{`)
+	for i := 0; i <= maxServices; i++ {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, `"svc%d":{"type":"A","records":["10.0.0.1"],"ttl":5}`, i)
+	}
+	sb.WriteString(`}}`)
+	os.WriteFile(path, []byte(sb.String()), 0o644)
+
+	store := NewStateStore()
+	// Same rationale as TestAPI_Persist_LoadState_UnparseableJSON above.
+	store.Put("keep.service.local.", RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.9"}, TTL: 5})
+	api, ts := newTestAPIServerWithPersist(store, "service.local.", path)
+	defer ts.Close()
+
+	api.LoadState()
+
+	rs, ok := store.Get("keep.service.local.")
+	if !ok || rs.Records[0] != "10.0.0.9" {
+		t.Errorf("expected pre-existing entry to survive an oversized persist file, got ok=%v rs=%v", ok, rs)
 	}
 }
 
@@ -1468,5 +1636,138 @@ func TestAPI_InvalidServiceName_Rejected(t *testing.T) {
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("name %q: expected 400, got %d", name, resp.StatusCode)
 		}
+	}
+}
+
+// --- Service count cap: API-level boundary tests ---
+
+func TestAPI_PutService_NewServiceAtCapacity_Rejected(t *testing.T) {
+	store := NewStateStore()
+	for i := range maxServices {
+		store.Put(fmt.Sprintf("svc%d.local.", i), RecordSet{Type: dns.TypeA, Records: []string{"10.0.0.1"}, TTL: 5})
+	}
+	_, ts := newTestAPIServer(store)
+	defer ts.Close()
+
+	resp := doRequest(t, ts, "PUT", "/v1/services/overflow.local", `{"type":"A","records":["10.0.0.2"],"ttl":5}`)
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400 for a new service once the store is full, got %d", resp.StatusCode)
+	}
+}
+
+func TestAPI_PutState_ExactlyMaxServices_Accepted(t *testing.T) {
+	store := NewStateStore()
+	_, ts := newTestAPIServer(store)
+	defer ts.Close()
+
+	var sb strings.Builder
+	sb.WriteString(`{"services":{`)
+	for i := range maxServices {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, `"svc%d":{"type":"A","records":["10.0.0.1"],"ttl":5}`, i)
+	}
+	sb.WriteString(`}}`)
+
+	resp := doRequest(t, ts, "PUT", "/v1/state", sb.String())
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("expected 200 for exactly maxServices (%d), got %d", maxServices, resp.StatusCode)
+	}
+}
+
+func TestAPI_PutService_ExactlyMaxRecords_Accepted(t *testing.T) {
+	store := NewStateStore()
+	_, ts := newTestAPIServer(store)
+	defer ts.Close()
+
+	records := make([]string, maxRecordsPerService)
+	for i := range records {
+		records[i] = fmt.Sprintf("10.0.%d.%d", i/256, i%256)
+	}
+	body := fmt.Sprintf(`{"type":"A","records":["%s"],"ttl":5}`, strings.Join(records, `","`))
+
+	resp := doRequest(t, ts, "PUT", "/v1/services/at-limit.local", body)
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("expected 200 for exactly maxRecordsPerService (%d), got %d", maxRecordsPerService, resp.StatusCode)
+	}
+}
+
+// --- Persist suppression tests ---
+
+// TestAPI_Persist_SuppressedAfterLoadFailure is the regression the
+// suppression exists to prevent: once LoadState fails to parse an existing
+// file, further writes must leave that file untouched until a full state
+// replacement takes over, so records it may still hold are not silently
+// overwritten by a store that started empty.
+func TestAPI_Persist_SuppressedAfterLoadFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	corrupt := []byte(`not json at all`)
+	os.WriteFile(path, corrupt, 0o644)
+
+	store := NewStateStore()
+	api, ts := newTestAPIServerWithPersist(store, "service.local.", path)
+	defer ts.Close()
+
+	api.LoadState()
+
+	resp := doRequest(t, ts, "PUT", "/v1/services/new-entry", `{"type":"A","records":["10.0.0.1"],"ttl":5}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("persist file disappeared: %v", err)
+	}
+	if string(after) != string(corrupt) {
+		t.Errorf("expected persist file to remain untouched after a failed load, got %q", after)
+	}
+
+	// A full state replacement makes the in-memory state authoritative again
+	// and takes over the file.
+	resp2 := doRequest(t, ts, "PUT", "/v1/state", `{"services":{"resumed":{"type":"A","records":["10.0.0.2"],"ttl":5}}}`)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp2.StatusCode)
+	}
+
+	final, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("persist file missing after full state replacement: %v", err)
+	}
+	var state statePayload
+	if err := json.Unmarshal(final, &state); err != nil {
+		t.Fatalf("persist file not written by full state replacement: %v", err)
+	}
+	if _, ok := state.Services["resumed"]; !ok {
+		t.Errorf("expected 'resumed' in persisted state after PUT /v1/state, got %v", state.Services)
+	}
+}
+
+func TestAPI_LoadState_CleansUpAbandonedTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	os.WriteFile(path, []byte(`{"services":{}}`), 0o644)
+
+	tmpPath := path + ".abc123.tmp"
+	os.WriteFile(tmpPath, []byte("leftover"), 0o644)
+
+	store := NewStateStore()
+	api, ts := newTestAPIServerWithPersist(store, "service.local.", path)
+	defer ts.Close()
+
+	api.LoadState()
+
+	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+		t.Errorf("expected abandoned temp file to be removed, stat err = %v", err)
 	}
 }

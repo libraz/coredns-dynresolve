@@ -21,6 +21,7 @@ type DynResolve struct {
 	cache      *Cache
 	fallbackIP net.IP
 	ttl        uint32
+	zone       string // server block zone, FQDN with trailing dot
 }
 
 // Name implements the plugin.Handler interface.
@@ -34,25 +35,37 @@ func (d *DynResolve) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.
 	defer func() {
 		if rec := recover(); rec != nil {
 			log.Errorf("recovered panic in ServeDNS: %v\n%s", rec, debug.Stack())
+			written := false
 			func() {
 				defer func() { recover() }() //nolint:errcheck
 				m := new(dns.Msg)
 				m.SetRcode(r, dns.RcodeServerFailure)
-				w.WriteMsg(m) //nolint:errcheck
+				written = w.WriteMsg(m) == nil
 			}()
+			// plugin.ClientWrite reads SERVFAIL as "no reply was written" and makes
+			// the server layer send its own, so report success once the SERVFAIL is
+			// already on the wire — otherwise the client receives two responses.
 			rcode = dns.RcodeServerFailure
+			if written {
+				rcode = dns.RcodeSuccess
+			}
 			err = fmt.Errorf("internal panic: %v", rec)
 		}
 	}()
 
 	state := request.Request{W: w, Req: r}
 
-	// Only handle A record queries.
-	if state.QType() != dns.TypeA {
+	qname := state.Name()
+
+	// Only A records are stored. A name the plugin owns must answer NODATA for
+	// other types rather than defer: the next plugin has no knowledge of this
+	// name and would answer NXDOMAIN, or SERVFAIL when no plugin follows.
+	if qtype := state.QType(); qtype != dns.TypeA && qtype != dns.TypeANY {
+		if d.owns(qname) {
+			return d.writeNoData(w, r)
+		}
 		return plugin.NextOrFailure(d.Name(), d.Next, ctx, w, r)
 	}
-
-	qname := state.Name()
 
 	// 1. Check cache for fresh hit.
 	if rs, fresh, found := d.cache.Get(qname, dns.TypeA); found && fresh {
@@ -65,14 +78,17 @@ func (d *DynResolve) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.
 		return d.writeResponse(w, r, rs, state)
 	}
 
-	// 3. Fallback: stale cache.
-	if rs, _, found := d.cache.Get(qname, dns.TypeA); found {
-		log.Warningf("serving stale cache for %s", qname)
+	// 3. Fallback: stale cache. A concurrent request may have refreshed the
+	// entry since step 1, so only warn when it is genuinely stale.
+	if rs, fresh, found := d.cache.Get(qname, dns.TypeA); found {
+		if !fresh {
+			log.Warningf("serving stale cache for %s", qname)
+		}
 		return d.writeResponse(w, r, rs, state)
 	}
 
-	// 4. Fallback: configured fallback IP (only for names previously resolved by this plugin).
-	if d.fallbackIP != nil && d.cache.Known(qname, dns.TypeA) {
+	// 4. Fallback: configured fallback IP (only for names ever registered here).
+	if d.fallbackIP != nil && d.source.Known(qname) {
 		log.Warningf("serving fallback IP for %s", qname)
 		rs := RecordSet{
 			Type:    dns.TypeA,
@@ -104,6 +120,62 @@ func (d *DynResolve) writeResponse(w dns.ResponseWriter, r *dns.Msg, rs RecordSe
 	}
 
 	return dns.RcodeSuccess, nil
+}
+
+// owns reports whether the plugin would answer an A query for the name. Types
+// it holds no records for must then answer NODATA rather than defer, so that
+// A and non-A queries agree on whether the name exists.
+func (d *DynResolve) owns(qname string) bool {
+	if d.source.Has(qname) {
+		return true
+	}
+	if _, _, found := d.cache.Get(qname, dns.TypeA); found {
+		return true
+	}
+	return d.fallbackIP != nil && d.source.Known(qname)
+}
+
+// writeNoData answers NOERROR with an empty answer section, for a name the
+// plugin owns that has no record of the requested type.
+func (d *DynResolve) writeNoData(w dns.ResponseWriter, r *dns.Msg) (int, error) {
+	m := new(dns.Msg)
+	m.SetReply(r)
+	m.Authoritative = true
+	if soa := d.soa(); soa != nil {
+		m.Ns = []dns.RR{soa}
+	}
+
+	if err := w.WriteMsg(m); err != nil {
+		return dns.RcodeServerFailure, fmt.Errorf("failed to write response: %w", err)
+	}
+
+	return dns.RcodeSuccess, nil
+}
+
+// soa synthesizes the zone's SOA so that a NODATA reply carries the MINIMUM
+// field resolvers need to negative-cache it (RFC 2308). The plugin stores no
+// zone apex data, so the record is derived from the server block's zone and
+// the configured TTL; the serial is fixed because nothing here is transferred.
+// Returns nil when the plugin was configured without a zone.
+func (d *DynResolve) soa() dns.RR {
+	if d.zone == "" {
+		return nil
+	}
+	return &dns.SOA{
+		Hdr: dns.RR_Header{
+			Name:   d.zone,
+			Rrtype: dns.TypeSOA,
+			Class:  dns.ClassINET,
+			Ttl:    d.ttl,
+		},
+		Ns:      "ns." + d.zone,
+		Mbox:    "hostmaster." + d.zone,
+		Serial:  1,
+		Refresh: 7200,
+		Retry:   1800,
+		Expire:  86400,
+		Minttl:  d.ttl,
+	}
 }
 
 // buildA constructs A record RRs from the given IP addresses.
