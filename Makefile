@@ -9,7 +9,7 @@
         pkg-test-deb-jammy pkg-test-deb-noble
 
 # CoreDNS version to build against
-COREDNS_VERSION ?= v1.14.7
+COREDNS_VERSION ?= v1.15.0
 
 # Plugin module path
 PLUGIN_MODULE := github.com/libraz/coredns-dynresolve/plugin/dynresolve

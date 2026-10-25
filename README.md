@@ -270,7 +270,7 @@ The environment variable form is recommended for production to avoid storing sec
 
 ## Building
 
-Default base: **CoreDNS v1.14.7**. Override with `make build COREDNS_VERSION=v1.x.x`.
+Default base: **CoreDNS v1.15.0**. Override with `make build COREDNS_VERSION=v1.x.x`.
 
 ```bash
 git clone https://github.com/libraz/coredns-dynresolve.git

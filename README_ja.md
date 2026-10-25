@@ -268,7 +268,7 @@ infra.local {
 
 ## ビルド
 
-デフォルトベース: **CoreDNS v1.14.7**。`make build COREDNS_VERSION=v1.x.x` で変更可能。
+デフォルトベース: **CoreDNS v1.15.0**。`make build COREDNS_VERSION=v1.x.x` で変更可能。
 
 ```bash
 git clone https://github.com/libraz/coredns-dynresolve.git
