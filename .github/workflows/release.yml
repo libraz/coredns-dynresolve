@@ -20,7 +20,7 @@ jobs:
       - name: Lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.13.2
+          version: v2.15.0
       - name: Test
         run: go test -race ./...
 
@@ -33,16 +33,16 @@ jobs:
         include:
           - el_version: "9"
             arch: x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-26.04
           - el_version: "9"
             arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
           - el_version: "10"
             arch: x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-26.04
           - el_version: "10"
             arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@v7
       - name: Build RPM
@@ -65,19 +65,19 @@ jobs:
           - ubuntu_version: "22.04"
             codename: jammy
             arch: amd64
-            runner: ubuntu-latest
+            runner: ubuntu-26.04
           - ubuntu_version: "22.04"
             codename: jammy
             arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
           - ubuntu_version: "24.04"
             codename: noble
             arch: amd64
-            runner: ubuntu-latest
+            runner: ubuntu-26.04
           - ubuntu_version: "24.04"
             codename: noble
             arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@v7
       - name: Build DEB
